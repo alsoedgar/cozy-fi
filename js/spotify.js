@@ -77,7 +77,9 @@ class SpotifyClient {
   }
 
   emitError(message) {
-    const safeMessage = typeof message === 'string' ? message : 'Spotify request failed.';
+    const safeMessage = typeof message === 'string'
+      ? message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
+      : 'Spotify request failed.';
     console.error('[Spotify]', safeMessage);
     if (this.onErrorCallback) this.onErrorCallback(safeMessage);
   }

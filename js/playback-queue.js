@@ -22,9 +22,10 @@ function normalizeTrack(value) {
 }
 
 class PlaybackQueue {
-  constructor({ request, device, publish = () => {}, warn = () => {}, random = Math.random }) {
+  constructor({ request, device, isLocal = () => false, publish = () => {}, warn = () => {}, random = Math.random }) {
     this.request = request;
     this.device = device;
+    this.isLocal = isLocal;
     this.publish = publish;
     this.warn = warn;
     this.random = random;
@@ -44,6 +45,8 @@ class PlaybackQueue {
     this.acknowledgedState = null;
     this.commandAt = 0;
     this.deferredEdit = false;
+    this.albumOnly = false;
+    this.albumDevice = null;
     this.publish(this.snapshot());
   }
 
@@ -122,7 +125,40 @@ class PlaybackQueue {
     this.lastState = null;
     this.acknowledgedState = null;
     this.deferredEdit = false;
+    this.albumOnly = false;
     this.changed();
+    return true;
+  }
+
+  async playWindow(body, selected) {
+    const endpoint = this.endpoint('play');
+    const generation = this.generation;
+    const device = this.device();
+    const localList = body.uris && this.isLocal();
+    if (!localList || this.albumDevice !== device) {
+      try {
+        await this.request(endpoint, 'PUT', body);
+        return false;
+      } catch (error) {
+        if (!localList || error.status !== 403 || !/restriction violated/i.test(error.message)) throw error;
+      }
+    }
+
+    // Some standalone devices accept an album context but reject a URI list.
+    // Keep Cozy-Fi's order and select only the requested song within its album.
+    const album = selected.album?.uri ||
+      (await this.request('v1/tracks/' + selected.id))?.album?.uri;
+    if (!/^spotify:album:[a-zA-Z0-9]+$/.test(album || '')) throw new Error('No playable album found for this track.');
+    if (generation !== this.generation || !this.isLocal() || device !== this.device()) {
+      throw new Error('The playback device changed.');
+    }
+    const context = { context_uri: album, offset: { uri: selected.uri } };
+    if (body.position_ms) context.position_ms = body.position_ms;
+    await this.request(endpoint, 'PUT', context);
+    if (generation !== this.generation || !this.isLocal() || device !== this.device()) {
+      throw new Error('The playback device changed.');
+    }
+    this.albumDevice = device;
     return true;
   }
 
@@ -142,10 +178,10 @@ class PlaybackQueue {
         deferred.push(endpoint);
       }
     }
-    await this.request(this.endpoint('play'), 'PUT', nativeBody || {
-      uris: window.map(entry => entry.uri), offset: { position: index - first },
-      position_ms: Math.max(0, Math.floor(positionMs))
-    });
+    const body = { uris: window.map(entry => entry.uri) };
+    if (index > first || positionMs > 0) body.offset = { position: index - first };
+    if (positionMs > 0) body.position_ms = Math.floor(positionMs);
+    const albumOnly = await this.playWindow(nativeBody || body, entries[index]);
     // Play succeeded: never discard its queue or stop audio because a secondary
     // preference is unsupported. Retry deferred settings now that it is active.
     for (const endpoint of deferred) {
@@ -153,6 +189,7 @@ class PlaybackQueue {
       catch (error) { this.warn(`Playback started, but Spotify could not update ${endpoint.includes('/shuffle?') ? 'shuffle' : 'repeat'}.`, error); }
     }
     if (paused) await this.request(this.endpoint('pause'), 'PUT');
+    this.albumOnly = albumOnly;
     return nativeBody ? entries.map(entry => entry.queueId) : window.map(entry => entry.queueId);
   }
 
@@ -228,7 +265,7 @@ class PlaybackQueue {
     const current = this.entries[this.index];
     // Connect can briefly report the old song after acknowledging a command.
     if (Date.now() - this.commandAt < 1800 && state.item.uri !== current?.uri) return false;
-    if (Date.now() - this.commandAt >= 1800 && this.context?.uri &&
+    if (!this.albumOnly && Date.now() - this.commandAt >= 1800 && this.context?.uri &&
       /^spotify:(playlist|album):/.test(state.context?.uri || '') && state.context.uri !== this.context.uri) {
       this.reset();
       return true;
@@ -257,13 +294,14 @@ class PlaybackQueue {
   }
 
   async applyDeferredEditAtBoundary(state, generation) {
-    if (!this.deferredEdit || !state?.item || this.index < 0) return null;
+    if ((!this.deferredEdit && !this.albumOnly) || !state?.item || this.index < 0) return null;
     const current = this.entries[this.index];
     const sameUri = state.item.uri === current?.uri;
     const looped = sameUri && this.entries[this.index + 1]?.uri === current.uri &&
       this.lastState?.progress_ms > 3000 && state.progress_ms < this.lastState.progress_ms - 2000 &&
       this.lastState.progress_ms > (current.duration_ms || state.item.duration_ms) - 12000;
     if (sameUri && !looped) return null;
+    if (Date.now() - this.commandAt < 1800) return null;
 
     const nextIndex = this.index + 1;
     const expected = this.entries[nextIndex];
@@ -271,6 +309,7 @@ class PlaybackQueue {
       await this.request(this.endpoint('pause'), 'PUT');
       if (generation !== this.generation) throw new Error('The playback session changed.');
       this.deferredEdit = false;
+      this.albumOnly = false;
       this.acknowledgedState = { ...state, is_playing: false };
       this.commandAt = Date.now();
       return { handled: true, state: this.acknowledgedState };
@@ -306,7 +345,7 @@ class PlaybackQueue {
       if (this.index >= 0 && state?.item?.uri === this.entries[this.index]?.uri) {
         const at = this.windowIds.indexOf(this.entries[this.index].queueId);
         const more = this.windowIds.at(-1) !== this.entries.at(-1)?.queueId;
-        if (!this.deferredEdit && more && at >= this.windowIds.length - 8 && state.is_playing) {
+        if (!this.deferredEdit && !this.albumOnly && more && at >= this.windowIds.length - 8 && state.is_playing) {
           const windowIds = await this.write(this.entries, this.index, state.progress_ms);
           if (generation !== this.generation) return null;
           this.windowIds = windowIds;

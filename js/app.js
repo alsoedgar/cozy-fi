@@ -164,6 +164,7 @@ document.addEventListener('DOMContentLoaded', () => {
   };
   setSidebarExpanded(false);
 
+  window.matchMedia('(min-width: 840px)').addEventListener('change', () => setSidebarExpanded(false));
   sidebarToggle.addEventListener('click', (e) => {
     e.stopPropagation();
     setSidebarExpanded(!sidebar.classList.contains('expanded'));
@@ -192,10 +193,13 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   const sidePlayerToggle = document.getElementById('side-player-toggle');
+  const wideSidePlayer = document.getElementById('wide-side-player');
   const sidePlayerToggleState = document.getElementById('side-player-toggle-state');
   const updateSidePlayerToggle = state => {
     const visible = Boolean(state?.visible);
     sidePlayerToggle?.setAttribute('aria-pressed', String(visible));
+    wideSidePlayer.setAttribute('aria-pressed', String(visible));
+    wideSidePlayer.title = visible ? 'Hide the compact side player' : 'Show the compact side player';
     if (sidePlayerToggleState) sidePlayerToggleState.textContent = visible ? 'HIDE' : 'SHOW';
     if (sidePlayerToggle) {
       sidePlayerToggle.title = visible ? 'Hide the compact side player' : 'Show the compact side player';
@@ -208,7 +212,9 @@ document.addEventListener('DOMContentLoaded', () => {
       .then(updateSidePlayerToggle)
       .catch(error => console.warn('Could not read side-player state:', error));
   }
+  wideSidePlayer.addEventListener('click', () => sidePlayerToggle.click());
   sidePlayerToggle?.addEventListener('click', async () => {
+    wideSidePlayer.disabled = true;
     sidePlayerToggle.disabled = true;
     try {
       updateSidePlayerToggle(await sidePlayerApi.toggle());
@@ -216,6 +222,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) {
       showErrorBanner(error?.message || 'Could not open the side player.');
     } finally {
+      wideSidePlayer.disabled = false;
       sidePlayerToggle.disabled = false;
     }
   });

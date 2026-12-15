@@ -418,8 +418,11 @@ input, textarea {
 }
 
 /* Compact windows keep the drawer. Larger windows also get direct navigation. */
-.header-bar { display: none; }
+.header-bar, #wide-side-player { display: none; }
 @media (min-width: 840px) {
+  #sidebar-toggle, #app-sidebar { display: none; }
+  #wide-side-player { display: block; }
+  #wide-side-player[aria-pressed="true"] { background: var(--accent-color); color: var(--button-filled-text); }
   .header-bar {
     display: flex;
     flex: 0 0 66px;

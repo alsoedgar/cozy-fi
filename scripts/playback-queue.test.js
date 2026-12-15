@@ -58,16 +58,20 @@ test('a rejected Play command remains an error and leaves the previous queue int
   assert.deepEqual(queue.snapshot(), before);
 });
 
-function fixture() {
+function fixture({ local = false, restrictLists = false } = {}) {
   const calls = [];
   const events = [];
   let state = { device: { id: 'device' }, item: null, progress_ms: 0, is_playing: false };
   let failure = null;
   const queue = new PlaybackQueue({
-    device: () => 'device', random: () => 0,
+    isLocal: () => local, device: () => 'device', random: () => 0,
     publish: value => events.push(value),
     request: async (endpoint, method = 'GET', body) => {
       calls.push({ endpoint, method, body });
+      if (restrictLists && body?.uris) {
+        throw Object.assign(new Error('Player command failed: Restriction violated'), { status: 403 });
+      }
+      if (endpoint.startsWith('v1/tracks/')) return { album: { uri: 'spotify:album:lookup' } };
       if (failure?.(endpoint, method, body)) throw new Error('Network failed');
       if (method === 'GET') return structuredClone(state);
       if (endpoint.includes('/play?') && body) {
@@ -299,4 +303,65 @@ test('local, unavailable and non-track URIs are rejected', () => {
   assert.equal(normalizeTrack({ ...song('a'), is_local: true }), null);
   assert.equal(normalizeTrack('spotify:episode:a'), null);
   assert.equal(normalizeTrack('https://example.com'), null);
+});
+
+const albumSong = id => ({ ...song(id), album: { uri: 'spotify:album:' + id } });
+
+test('restricted local lists use the selected album track and preserve the edited queue across albums', async () => {
+  const f = fixture({ local: true, restrictLists: true });
+  const plays = () => f.calls.filter(call => call.endpoint.includes('/play?')).map(call => call.body);
+  await f.queue.start(['a', 'b', 'c'].map(albumSong), 1);
+  assert.deepEqual(plays()[1], { context_uri: 'spotify:album:b', offset: { uri: 'spotify:track:b' } });
+  assert.equal(f.queue.snapshot().currentlyPlaying.id, 'b');
+  f.state({ item: albumSong('b'), progress_ms: 170000 });
+  await f.queue.edit('add', albumSong('extra'));
+  assert.equal(plays().length, 2);
+  f.state({ item: song('unwanted'), progress_ms: 300 });
+  const state = await f.queue.observe();
+  assert.equal(state.item.id, 'extra');
+  assert.deepEqual(f.queue.snapshot().queue.map(track => track.id), ['c']);
+  assert.deepEqual(plays()[2], { context_uri: 'spotify:album:extra', offset: { uri: 'spotify:track:extra' } });
+  await f.queue.edit('next');
+  assert.equal(f.queue.snapshot().currentlyPlaying.id, 'c');
+  assert.equal(plays().filter(body => body.uris).length, 1);
+});
+
+test('single-track recovery looks up a missing album URI and restores the seek position', async () => {
+  const f = fixture({ local: true, restrictLists: true });
+  await f.queue.start([song('a')]);
+  await f.queue.restoreOnDevice(45210, false);
+  const play = f.calls.filter(call => call.endpoint.includes('/play?')).at(-1);
+  assert.deepEqual(play.body, {
+    context_uri: 'spotify:album:lookup', offset: { uri: 'spotify:track:a' }, position_ms: 45210
+  });
+  assert.ok(f.calls.at(-1).endpoint.includes('/pause?'));
+});
+
+test('an exhausted local queue pauses the album once and releases it', async () => {
+  const f = fixture({ local: true, restrictLists: true });
+  await f.queue.start([albumSong('a')]);
+  f.state({ item: song('other'), progress_ms: 100 });
+  await f.queue.observe();
+  f.state({ item: song('other'), is_playing: false });
+  await f.queue.observe();
+  assert.equal(f.calls.filter(call => call.endpoint.includes('/pause?')).length, 1);
+  assert.equal(f.queue.snapshot().managed, false);
+});
+
+test('a remote device restriction never triggers local album recovery', async () => {
+  const f = fixture({ restrictLists: true });
+  await assert.rejects(f.queue.start([albumSong('a')]), /Restriction violated/);
+  assert.equal(f.calls.some(call => call.body?.context_uri), false);
+});
+
+test('failed album playback preserves the previous queue and does not cache the fallback', async () => {
+  const f = fixture({ local: true, restrictLists: true });
+  f.queue.adopt(song('old'), [song('next')]);
+  const before = f.queue.snapshot();
+  f.fail((_endpoint, _method, body) => Boolean(body?.context_uri));
+  await assert.rejects(f.queue.start([albumSong('a')]), /Network failed/);
+  assert.deepEqual(f.queue.snapshot(), before);
+  f.fail(null);
+  await f.queue.start([albumSong('a')]);
+  assert.equal(f.calls.filter(call => call.body?.uris).length, 2);
 });

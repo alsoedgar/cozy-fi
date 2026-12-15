@@ -145,6 +145,7 @@ let queueMaintenanceInterval = null;
 const playbackQueue = new PlaybackQueue({
   request: (...args) => fetchWebApi(...args),
   device: () => requirePlaybackDevice(),
+  isLocal: () => Boolean(deviceId) && !usesExternalPlayback(),
   warn: (message, error) => {
     console.warn('[Playback]', message, error.message);
     sendToRenderer('spotify-playback-error', message);
@@ -2683,6 +2684,8 @@ async function runSmokeTest() {
         await demo.refreshMix();
         document.querySelectorAll('#mix-tracks .play-row-btn')[1]?.click();
         const checks = {
+          compactNavigation: Boolean(document.getElementById('sidebar-toggle').getClientRects().length) &&
+            !document.getElementById('wide-side-player').getClientRects().length,
           setupAction, compactRows, searchShortcut, playlistValidation: playlistValidation && !playlistDialog.open,
           mix: queued.map(track => track.id).join('') === 'bc' && viewFits('home'),
           title: document.title === 'Cozy-Fi',
@@ -2774,7 +2777,10 @@ async function runSmokeTest() {
           element.scrollTop = 0;
           return reachable && element.scrollWidth <= element.clientWidth + 8;
         });
-        resolve(shellBottom <= playerTop + 1 && pagesFit);
+        const wideNavigation = !document.getElementById('sidebar-toggle').getClientRects().length &&
+          !document.getElementById('app-sidebar').getClientRects().length &&
+          document.getElementById('wide-side-player').getClientRects().length > 0;
+        resolve(wideNavigation && shellBottom <= playerTop + 1 && pagesFit);
       }, 150))
     `, true);
     result.checks.wideShortPages = wideShortPages;
@@ -3075,6 +3081,7 @@ function createWindow() {
     minWidth: 360,
     minHeight: 520,
     show: !IS_SMOKE_TEST,
+    autoHideMenuBar: true,
     icon: path.join(__dirname, 'logo.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
