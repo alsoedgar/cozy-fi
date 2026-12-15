@@ -124,7 +124,21 @@ document.addEventListener('DOMContentLoaded', () => {
   const mainViews = document.querySelectorAll('.main-view');
   const headerBar = document.getElementById('top-header-bar');
 
+  let libraryLoaded = false;
+  let searchLoaded = false;
+  function loadView(view) {
+    if (view === 'library' && !libraryLoaded) {
+      libraryLoaded = true;
+      renderer.renderAll().catch(error => console.error('Could not refresh the library:', error));
+    }
+    if (view === 'search' && !searchLoaded) {
+      searchLoaded = true;
+      searchManager.refresh().catch(error => console.error('Could not refresh Search:', error));
+    }
+  }
+
   const router = new RouterClass(navItems, mainViews, headerBar, (viewId) => {
+    loadView(viewId);
     if (viewId === 'player') {
       updatePlayerView(currentDisplayedTrack || audio.getCurrentTrack());
       lyricsController.onPlayerViewVisible();
@@ -163,6 +177,14 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   document.addEventListener('keydown', event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' &&
+        !document.querySelector('dialog[open]') && document.getElementById('queue-overlay').style.display !== 'block') {
+      event.preventDefault();
+      router.navigate('search');
+      searchInput.focus();
+      searchInput.select();
+      return;
+    }
     if (event.key === 'Escape' && sidebar.classList.contains('expanded')) {
       setSidebarExpanded(false);
       sidebarToggle.focus();
@@ -289,6 +311,23 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   );
 
+  const compactTracks = document.getElementById('compact-track-toggle');
+  compactTracks.checked = localStorage.getItem('cozy-compact-tracks') === 'true';
+  document.body.classList.toggle('compact-tracks', compactTracks.checked);
+  compactTracks.addEventListener('change', () => {
+    document.body.classList.toggle('compact-tracks', compactTracks.checked);
+    localStorage.setItem('cozy-compact-tracks', String(compactTracks.checked));
+  });
+
+  const mixMode = document.getElementById('mix-mode');
+  const savedMode = localStorage.getItem('cozy-home-mix');
+  if ([...mixMode.options].some(option => option.value === savedMode)) mixMode.value = savedMode;
+  mixMode.addEventListener('change', () => {
+    localStorage.setItem('cozy-home-mix', mixMode.value);
+    void searchManager.refreshMix();
+  });
+  document.getElementById('mix-refresh').addEventListener('click', () => searchManager.refreshMix(true));
+
   // Library category tags click handlers
   const libraryTags = document.querySelectorAll('.library-tag');
   libraryTags.forEach(tag => {
@@ -361,10 +400,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const playbackModeSelect = document.getElementById('playback-mode-select');
   const playbackCapabilityBadge = document.getElementById('playback-capability-badge');
+  const localAudioOutputSelect = document.getElementById('local-audio-output-select');
+  const localAudioOutputRefresh = document.getElementById('refresh-local-audio-output');
+  const spotifyDeviceSelect = document.getElementById('spotify-device-select');
+  const spotifyDevicesRefresh = document.getElementById('refresh-spotify-devices');
+  const spotifyDeviceFeedback = document.getElementById('spotify-device-feedback');
+  const audioOutputStatus = document.getElementById('audio-output-status');
+  let localAudioOutputState = null;
+  let spotifyPlaybackDevices = null;
+  let localAudioOutputsBusy = false;
+  let spotifyDevicesBusy = false;
   let lastExternalPlaybackState = null;
   let lastExternalControlState = null;
+  let lastLocalControlState = null;
   spotify.onPlaybackCapabilityChange(capability => {
     updatePlaybackCapabilityUI(capability);
+    updateAudioRoutingStatus(capability);
     ui.setPlaybackCapability(capability);
     const external = capability?.mode === 'external';
     const externalControl = external && Boolean(capability?.canControlExternally);
@@ -373,17 +424,25 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     if (
       lastExternalPlaybackState !== null &&
-      (lastExternalPlaybackState !== external || lastExternalControlState !== externalControl)
+      (lastExternalPlaybackState !== external || lastExternalControlState !== externalControl || lastLocalControlState !== capability.canPlayLocally)
     ) {
-      renderer.renderLibraryPlaylists(renderer.activeType).catch(error => console.error(error));
-      if (renderer.currentTrackContext) {
+      searchManager.renderMix();
+      if (libraryLoaded) renderer.renderLibraryPlaylists(renderer.activeType).catch(error => console.error(error));
+      if (libraryLoaded && renderer.currentTrackContext) {
         const context = renderer.currentTrackContext;
         renderer.renderLibraryTracks(context.id, context.name, context.type, context.cover).catch(error => console.error(error));
       }
-      searchManager.triggerSearch(searchInput.value.trim(), searchManager.searchPage).catch(error => console.error(error));
+      if (searchLoaded) searchManager.triggerSearch(searchInput.value.trim(), searchManager.searchPage).catch(error => console.error(error));
     }
     lastExternalPlaybackState = external;
     lastExternalControlState = externalControl;
+    lastLocalControlState = capability.canPlayLocally;
+  });
+
+  window.cozyApi?.events.onAudioOutputChanged(state => {
+    localAudioOutputState = state || null;
+    renderLocalAudioOutputs();
+    updateAudioRoutingStatus(spotify.playbackCapability);
   });
 
   // 7. Track change synchronization
@@ -504,7 +563,7 @@ document.addEventListener('DOMContentLoaded', () => {
           playbackContextPosition: previousContextPosition
         };
 
-        if (currentTrack.id !== lastSpotifyTrackId) {
+        if (currentTrack.id !== lastSpotifyTrackId || currentDisplayedTrack?.spotifyUri !== currentTrack.uri) {
           lastSpotifyTrackId = currentTrack.id;
           updatePlayerBarUI(mockTrack, isPlaying);
           updatePlayerView(mockTrack);
@@ -668,9 +727,7 @@ document.addEventListener('DOMContentLoaded', () => {
         likeBtn.textContent = 'UNLIKE';
       }
       renderer.invalidateLikedCache();
-      if (renderer.currentTrackContext?.type === 'liked') {
-        await renderer.renderLikedSongs();
-      }
+      if (libraryLoaded && renderer.currentTrackContext?.type === 'liked') await renderer.renderLikedSongs();
     } catch (e) {
       console.error(e);
     }
@@ -883,30 +940,239 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Add New Playlist Button click handler
-  document.getElementById('create-playlist-btn').addEventListener('click', async () => {
-    if (!spotify.isAuthenticated) {
-      alert('Please link your Spotify account in Settings to create playlists!');
+  const playlistDialog = document.getElementById('playlist-dialog');
+  const playlistForm = document.getElementById('playlist-form');
+  const playlistName = document.getElementById('playlist-name');
+  const playlistError = document.getElementById('playlist-error');
+  document.getElementById('create-playlist-btn').addEventListener('click', () => {
+    if (!spotify.isAuthenticated) return router.navigate('settings');
+    playlistForm.reset();
+    playlistError.textContent = '';
+    playlistDialog.showModal();
+  });
+  document.getElementById('playlist-cancel').addEventListener('click', () => playlistDialog.close());
+  playlistDialog.addEventListener('cancel', event => {
+    if (playlistForm.hasAttribute('aria-busy')) event.preventDefault();
+  });
+  playlistForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (playlistForm.hasAttribute('aria-busy')) return;
+    const name = playlistName.value.trim();
+    if (!name) {
+      playlistError.textContent = 'Enter a playlist name.';
+      playlistName.focus();
       return;
     }
-    const name = prompt('Enter a name for your new playlist:');
-    if (!name) return;
-
+    playlistError.textContent = '';
+    playlistForm.setAttribute('aria-busy', 'true');
+    for (const control of playlistForm.elements) control.disabled = true;
     try {
-      const newPl = await spotify.createPlaylist(null, name);
-      if (newPl) {
-        alert(`Playlist "${name}" created successfully!`);
-        renderer.renderLibraryPlaylists(renderer.activeType);
-      }
-    } catch (e) {
-      console.error(e);
-      alert('Failed to create playlist.');
+      await spotify.createPlaylist(null, name);
+      playlistDialog.close();
+      showStatusBanner('Created “' + name + '”.');
+      renderer.libraryCache.playlists = null;
+      renderer.libraryPage = 1;
+      void renderer.renderLibraryPlaylists(renderer.activeType).catch(console.error);
+    } catch {
+      playlistError.textContent = 'Couldn’t create the playlist. Check your connection and try again.';
+    } finally {
+      playlistForm.removeAttribute('aria-busy');
+      for (const control of playlistForm.elements) control.disabled = false;
     }
   });
   document.getElementById('create-playlist-btn').addEventListener('keydown', event => {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       event.currentTarget.click();
+    }
+  });
+
+  function appendSelectOption(select, value, label, { disabled = false } = {}) {
+    if (!select) return null;
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    option.disabled = disabled;
+    select.appendChild(option);
+    return option;
+  }
+
+  function selectedLocalAudioOutputLabel() {
+    if (localAudioOutputState?.selectedDevice) return localAudioOutputState.selectedDevice;
+    if (localAudioOutputState?.defaultDevice) return `system default (${localAudioOutputState.defaultDevice})`;
+    return 'the system default output';
+  }
+
+  function renderLocalAudioOutputs() {
+    if (!localAudioOutputSelect) return;
+    localAudioOutputSelect.replaceChildren();
+    const state = localAudioOutputState;
+    if (!state) {
+      appendSelectOption(localAudioOutputSelect, '', 'Loading local outputs…', { disabled: true });
+    } else {
+      const defaultLabel = state.defaultDevice
+        ? `System default (${state.defaultDevice})`
+        : 'System default';
+      appendSelectOption(localAudioOutputSelect, '', defaultLabel);
+      const knownDeviceNames = new Set();
+      for (const device of Array.isArray(state.devices) ? state.devices : []) {
+        if (!device?.name || knownDeviceNames.has(device.name)) continue;
+        knownDeviceNames.add(device.name);
+        appendSelectOption(
+          localAudioOutputSelect,
+          device.name,
+          device.isDefault ? `${device.name} (current default)` : device.name
+        );
+      }
+      if (state.selectedDevice && !knownDeviceNames.has(state.selectedDevice)) {
+        appendSelectOption(localAudioOutputSelect, state.selectedDevice, `${state.selectedDevice} (unavailable)`, { disabled: true });
+      }
+      localAudioOutputSelect.value = state.selectedDevice || '';
+    }
+    localAudioOutputSelect.disabled = localAudioOutputsBusy || !state;
+    if (localAudioOutputRefresh) localAudioOutputRefresh.disabled = localAudioOutputsBusy;
+  }
+
+  function renderSpotifyPlaybackDevices() {
+    if (!spotifyDeviceSelect) return;
+    spotifyDeviceSelect.replaceChildren();
+    const capability = spotify.playbackCapability || {};
+    const devices = Array.isArray(spotifyPlaybackDevices?.devices) ? spotifyPlaybackDevices.devices : [];
+    if (!spotify.isAuthenticated) {
+      appendSelectOption(spotifyDeviceSelect, '', 'Connect Spotify to see devices', { disabled: true });
+      if (spotifyDeviceFeedback) spotifyDeviceFeedback.textContent = '';
+    } else if (!devices.length) {
+      appendSelectOption(spotifyDeviceSelect, '', 'No available Spotify Connect devices', { disabled: true });
+      if (spotifyDeviceFeedback) {
+        spotifyDeviceFeedback.textContent = capability.tier === 'free'
+          ? 'Spotify requires Premium to move playback between devices.'
+          : 'Open Spotify on the device you want to use, then refresh this list.';
+      }
+    } else {
+      for (const device of devices) {
+        const labels = [device.name, device.type];
+        if (device.isActive) labels.push('active');
+        if (device.isRestricted) labels.push('restricted');
+        appendSelectOption(spotifyDeviceSelect, device.id, labels.join(' · '), { disabled: Boolean(device.isRestricted) });
+      }
+      const activeDeviceId = spotifyPlaybackDevices?.activeDeviceId || devices.find(device => device.isActive)?.id || '';
+      spotifyDeviceSelect.value = activeDeviceId;
+      if (spotifyDeviceFeedback) {
+        const active = devices.find(device => device.id === activeDeviceId);
+        spotifyDeviceFeedback.textContent = active
+          ? `${active.name} is the active Spotify device.`
+          : 'Choose a device to move playback there.';
+      }
+    }
+    const hasControllableDevice = devices.some(device => !device.isRestricted);
+    spotifyDeviceSelect.disabled = (
+      spotifyDevicesBusy ||
+      !spotify.isAuthenticated ||
+      capability.tier === 'free' ||
+      !hasControllableDevice
+    );
+    if (spotifyDevicesRefresh) spotifyDevicesRefresh.disabled = spotifyDevicesBusy || !spotify.isAuthenticated;
+  }
+
+  function updateAudioRoutingStatus(capability = spotify.playbackCapability) {
+    if (!audioOutputStatus) return;
+    const output = selectedLocalAudioOutputLabel();
+    if (capability?.mode === 'standalone') {
+      audioOutputStatus.textContent = `Cozy-Fi is playing through ${output}. Changing the local output briefly restarts the player and resumes the song when possible.`;
+      return;
+    }
+    if (capability?.mode === 'external') {
+      audioOutputStatus.textContent = 'Spotify App mode is active. Choose a Spotify Connect device below to move playback; the local output setting is used the next time Cozy-Fi standalone playback starts.';
+      return;
+    }
+    if (capability?.mode === 'disconnected') {
+      audioOutputStatus.textContent = `Cozy-Fi will use ${output} for standalone playback after Spotify is connected.`;
+      return;
+    }
+    audioOutputStatus.textContent = `Cozy-Fi will use ${output} when the local player is ready.`;
+  }
+
+  async function refreshLocalAudioOutputs({ quiet = false } = {}) {
+    if (!window.cozyApi?.spotify?.getLocalAudioOutputs || localAudioOutputsBusy) return;
+    localAudioOutputsBusy = true;
+    renderLocalAudioOutputs();
+    try {
+      localAudioOutputState = await spotify.getLocalAudioOutputs();
+    } catch (error) {
+      if (!quiet) showErrorBanner(error?.message || 'Could not list local audio outputs.');
+    } finally {
+      localAudioOutputsBusy = false;
+      renderLocalAudioOutputs();
+      updateAudioRoutingStatus(spotify.playbackCapability);
+    }
+  }
+
+  async function refreshSpotifyPlaybackDevices({ quiet = false } = {}) {
+    if (spotifyDevicesBusy) return;
+    if (!spotify.isAuthenticated) {
+      spotifyPlaybackDevices = null;
+      renderSpotifyPlaybackDevices();
+      return;
+    }
+    spotifyDevicesBusy = true;
+    renderSpotifyPlaybackDevices();
+    try {
+      spotifyPlaybackDevices = await spotify.getPlaybackDevices();
+    } catch (error) {
+      spotifyPlaybackDevices = null;
+      if (!quiet) showErrorBanner(error?.message || 'Could not list Spotify devices.');
+      if (spotifyDeviceFeedback) spotifyDeviceFeedback.textContent = error?.message || 'Could not list Spotify devices.';
+    } finally {
+      spotifyDevicesBusy = false;
+      renderSpotifyPlaybackDevices();
+    }
+  }
+
+  localAudioOutputRefresh?.addEventListener('click', () => {
+    void refreshLocalAudioOutputs();
+  });
+  localAudioOutputSelect?.addEventListener('change', async () => {
+    localAudioOutputsBusy = true;
+    renderLocalAudioOutputs();
+    try {
+      localAudioOutputState = await spotify.setLocalAudioOutput(localAudioOutputSelect.value);
+      const selection = localAudioOutputState.selectedDevice || 'the system default output';
+      showStatusBanner(localAudioOutputState.restarted
+        ? `Switching Cozy-Fi audio to ${selection}. Playback will resume when the local player reconnects.`
+        : `Cozy-Fi audio output saved: ${selection}.`);
+    } catch (error) {
+      showErrorBanner(error?.message || 'Could not change the local audio output.');
+      localAudioOutputsBusy = false;
+      await refreshLocalAudioOutputs({ quiet: true });
+    } finally {
+      localAudioOutputsBusy = false;
+      renderLocalAudioOutputs();
+      updateAudioRoutingStatus(spotify.playbackCapability);
+    }
+  });
+  spotifyDevicesRefresh?.addEventListener('click', () => {
+    void refreshSpotifyPlaybackDevices();
+  });
+  spotifyDeviceSelect?.addEventListener('change', async () => {
+    spotifyDevicesBusy = true;
+    renderSpotifyPlaybackDevices();
+    try {
+      const result = await spotify.transferPlayback(spotifyDeviceSelect.value);
+      spotifyPlaybackDevices = {
+        devices: result?.devices || [],
+        activeDeviceId: result?.activeDeviceId || null
+      };
+      renderSpotifyPlaybackDevices();
+      const active = spotifyPlaybackDevices.devices.find(device => device.id === spotifyPlaybackDevices.activeDeviceId);
+      showStatusBanner(active ? `Playback moved to ${active.name}.` : 'Playback device updated.');
+      schedulePlaybackPoll(350);
+    } catch (error) {
+      showErrorBanner(error?.message || 'Could not move playback to that Spotify device.');
+      spotifyDevicesBusy = false;
+      await refreshSpotifyPlaybackDevices({ quiet: true });
+    } finally {
+      spotifyDevicesBusy = false;
+      renderSpotifyPlaybackDevices();
     }
   });
 
@@ -981,6 +1247,8 @@ document.addEventListener('DOMContentLoaded', () => {
   let spotifyUiGeneration = 0;
   spotify.ready.then(() => {
     if (spotify.clientId) spotifyClientIdInput.value = spotify.clientId;
+    void refreshLocalAudioOutputs({ quiet: true });
+    if (spotify.isAuthenticated) void refreshSpotifyPlaybackDevices({ quiet: true });
   });
 
   spotify.onError(message => {
@@ -1013,10 +1281,22 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   spotify.onAuthStatusChange((authed) => {
+    if (playlistDialog.open) playlistDialog.close();
     renderer.clearCache();
     updateSpotifyUI(authed);
-    renderer.renderAll().catch(error => console.error('Could not refresh the library:', error));
-    searchManager.refresh().catch(error => console.error('Could not refresh Search:', error));
+    if (authed) void refreshSpotifyPlaybackDevices({ quiet: true });
+    else {
+      spotifyPlaybackDevices = null;
+      renderSpotifyPlaybackDevices();
+    }
+    searchManager.reset();
+    libraryLoaded = false;
+    searchLoaded = false;
+    loadView(router.currentView);
+    void searchManager.refreshMix();
+    if (authed && !currentDisplayedTrack) {
+      document.getElementById('daily-brew-desc').textContent = 'Pick a song below or search your library.';
+    }
     if (authed) {
       schedulePlaybackPoll(500);
       refreshOpenQueue();

@@ -84,6 +84,19 @@
             </div>
           </div>
         </div>
+        <section id="home-mix" aria-labelledby="mix-heading" hidden>
+          <div class="mix-toolbar">
+            <h2 id="mix-heading">Made for you</h2>
+            <select class="retro-button" id="mix-mode" aria-label="Home mix">
+              <option value="blend">Daily blend</option>
+              <option value="recent">Recently played</option>
+              <option value="discover">Artist discoveries</option>
+            </select>
+            <button class="retro-button" id="mix-refresh">Refresh</button>
+          </div>
+          <p id="mix-note" role="status"></p>
+          <div id="mix-tracks"></div>
+        </section>
       </main>
 
       <!-- 2. LIBRARY VIEW -->
@@ -103,7 +116,7 @@
             <div class="liked-header-row">
               <div>
                 <div class="liked-title">Liked Songs</div>
-                <div class="liked-meta">342 songs • Updated 2 hours ago</div>
+                <div class="liked-meta">Connect Spotify to load your songs</div>
               </div>
               <button class="retro-button filled" id="liked-play-all-btn" style="border-radius: 50%; width: 50px; height: 50px; justify-content: center;">PLAY</button>
             </div>
@@ -136,7 +149,7 @@
 
           <div class="search-bar-large">
             <label for="main-search-input" class="visually-hidden">Search Spotify tracks</label>
-            <input type="text" placeholder="Type something to start searching..." id="main-search-input" autocomplete="off">
+            <input type="text" placeholder="Search songs and artists (Ctrl / ⌘ + K)" id="main-search-input" autocomplete="off">
           </div>
 
           <div class="search-sub-title" id="search-sub-title">Recommended</div>
@@ -376,14 +389,14 @@
           </div>
         </div>
 
-        <!-- Activity Alerts -->
+        <!-- Track spacing -->
         <div class="alert-row retro-border" style="margin-bottom: 24px;">
           <div class="alert-info">
-            <div class="alert-title" id="activity-alert-title">Friends Activity Alerts</div>
-            <div class="alert-desc" id="activity-alert-desc">Unavailable: Spotify does not expose friends activity to this app.</div>
+            <div class="alert-title" id="compact-track-title">Compact song rows</div>
+            <div class="alert-desc" id="compact-track-desc">Fit more songs on Home, Search and Library.</div>
           </div>
-          <label class="switch-toggle" aria-labelledby="activity-alert-title" aria-describedby="activity-alert-desc">
-            <input type="checkbox" id="activity-alert-toggle" disabled>
+          <label class="switch-toggle" aria-labelledby="compact-track-title" aria-describedby="compact-track-desc">
+            <input type="checkbox" id="compact-track-toggle" aria-labelledby="compact-track-title" aria-describedby="compact-track-desc">
             <span class="slider-toggle"></span>
           </label>
         </div>
@@ -403,6 +416,34 @@
             <span class="capability-badge" id="playback-capability-badge">CHECKING</span>
           </div>
         </div>
+
+        <section class="audio-routing-card retro-border" aria-labelledby="audio-routing-title">
+          <div class="audio-routing-copy">
+            <div class="alert-title" id="audio-routing-title">Listening Device</div>
+            <div class="alert-desc" id="audio-output-status">Choose a local speaker or headphones for standalone playback, or move Spotify playback to another available Connect device.</div>
+          </div>
+          <div class="audio-routing-fields">
+            <div class="audio-routing-field">
+              <label for="local-audio-output-select">Cozy-Fi audio output</label>
+              <div class="audio-routing-controls">
+                <select id="local-audio-output-select" aria-describedby="audio-output-status" disabled>
+                  <option value="">System default</option>
+                </select>
+                <button class="retro-button" id="refresh-local-audio-output" type="button">REFRESH</button>
+              </div>
+            </div>
+            <div class="audio-routing-field">
+              <label for="spotify-device-select">Spotify Connect device</label>
+              <div class="audio-routing-controls">
+                <select id="spotify-device-select" aria-describedby="spotify-device-feedback" disabled>
+                  <option value="">Connect Spotify to see devices</option>
+                </select>
+                <button class="retro-button" id="refresh-spotify-devices" type="button">REFRESH</button>
+              </div>
+              <span class="audio-routing-feedback" id="spotify-device-feedback" role="status" aria-live="polite"></span>
+            </div>
+          </div>
+        </section>
 
         <!-- Spotify Developer Connection -->
         <div class="spotify-connect-card retro-border">
@@ -468,6 +509,19 @@
     </div>
   </footer>
 
+  <dialog class="retro-border" id="playlist-dialog" aria-labelledby="playlist-heading">
+    <form id="playlist-form">
+      <h2 id="playlist-heading">New private playlist</h2>
+      <label for="playlist-name">Playlist name</label>
+      <input id="playlist-name" required maxlength="100" autofocus autocomplete="off">
+      <p role="alert" id="playlist-error"></p>
+      <div class="mix-toolbar">
+        <button type="button" class="retro-button" id="playlist-cancel">Cancel</button>
+        <button type="submit" class="retro-button filled">Create</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Floating queue overlay -->
   <div id="queue-overlay" style="display: none;"></div>
 
@@ -480,6 +534,7 @@
   <script src="js/cover-theme.js"></script>
   <script src="js/theme.js"></script>
   <script src="js/render.js"></script>
+  <script src="js/discovery.js"></script>
   <script src="js/search.js"></script>
   <script src="js/ui.js"></script>
   <script src="js/lyrics.js"></script>

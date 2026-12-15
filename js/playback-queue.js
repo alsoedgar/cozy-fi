@@ -198,6 +198,31 @@ class PlaybackQueue {
     });
   }
 
+  restoreOnDevice(positionMs = 0, shouldPlay = true) {
+    return this.run(async generation => {
+      if (this.index < 0 || !this.entries.length) {
+        if (!shouldPlay) return null;
+        return this.request(this.endpoint('play'), 'PUT');
+      }
+      const position = Math.max(0, Math.floor(Number(positionMs) || 0));
+      const windowIds = await this.write(this.entries, this.index, position, !shouldPlay);
+      if (generation !== this.generation) throw new Error('The playback session changed.');
+      Object.assign(this, {
+        windowIds,
+        commandAt: Date.now(),
+        lastState: null,
+        deferredEdit: false
+      });
+      this.acknowledgedState = {
+        item: this.entries[this.index],
+        is_playing: Boolean(shouldPlay),
+        progress_ms: position,
+        device: { id: this.device() }
+      };
+      return this.changed();
+    });
+  }
+
   async reconcile(state) {
     if (!state?.item || this.index < 0) return false;
     const current = this.entries[this.index];

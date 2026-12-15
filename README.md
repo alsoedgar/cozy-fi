@@ -19,6 +19,8 @@ The preview track, artwork, and palette names are fictional and were captured fr
 
 Cozy-Fi gives a Premium listener a focused, customizable desktop interface for their own Spotify account. It is useful when you want a small always-on-top player, a calmer library/search experience, or standalone playback without keeping the Spotify desktop application open.
 
+- Choose Daily blend, Recently played, or Artist discoveries on Home. Artist discoveries search up to two artists from your listening history and exclude recordings already in the blend. Refresh rotates the artists when more are available.
+- Use Ctrl+K (Cmd+K on Mac) for Search. Selecting a song on Home or in Search plays from that song through the remaining displayed results. Switch on Compact song rows in Settings for tighter spacing. These layout and mix choices stay on this computer.
 - Search Spotify and browse saved playlists, albums, artists, liked songs, top tracks, and recent listening.
 - Play through Cozy-Fi's local Spotify Connect output on Premium accounts, or use Spotify-link mode as a fallback.
 - Select any playlist or album song and keep its list order for automatic advance and previous/next navigation.
@@ -79,7 +81,12 @@ Settings includes three playback choices:
 
 - **Auto** attempts to register the Cozy-Fi local player. A successful registration verifies standalone/Premium capability.
 - **Cozy-Fi standalone** explicitly requests the same Premium-only local-player behavior.
-- **Spotify app / browser** does not start the local player. Premium listeners can select an active Spotify device and still control playback, seeking, volume, and the Cozy-Fi queue from this app; Free or restricted accounts use Spotify links until an eligible device is available.
+- **Spotify app / browser** does not start the local player. Premium listeners can choose an available Spotify Connect device and transfer playback to it from Settings, then control playback, seeking, volume, and the Cozy-Fi queue from this app; Free or restricted accounts use Spotify links until an eligible device is available.
+
+The **Listening Device** card in Settings has two independent choices:
+
+- **Cozy-Fi audio output** lists speakers and headphones provided by the local Rodio backend. **System default** follows the operating system; choosing a named output keeps Cozy-Fi on that device. Changing it while standalone playback is running restarts the local player briefly and tries to resume the current song at the same position.
+- **Spotify Connect device** lists available Spotify devices and transfers playback to the selected unrestricted device. Moving from Cozy-Fi standalone playback switches the app to Spotify App mode so its controls continue to target the new device.
 
 ## Queue and discovery
 

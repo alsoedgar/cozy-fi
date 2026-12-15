@@ -10,6 +10,7 @@ const { spawn } = require('child_process');
 const librespotManifest = require('./librespot-checksums.json');
 const { normalizeContextOffset } = require('./js/playback-context');
 const { PlaybackQueue, normalizeTrack } = require('./js/playback-queue');
+const { normalizeAudioOutputName, parseLibrespotAudioDevices } = require('./js/audio-output');
 const { normalizeGlassOptions } = require('./js/cover-theme');
 const {
   normalizeLyricsLookup,
@@ -55,7 +56,13 @@ const REDIRECT_URI = 'http://127.0.0.1:8888/callback';
 const DEVICE_NAME = 'Cozy-Fi Player';
 const MAX_LIBRARY_ITEMS = 500;
 const PLAYBACK_PREFERENCES = new Set(['auto', 'standalone', 'external']);
+const LOCAL_AUDIO_OUTPUT_PROBE_TIMEOUT_MS = 8000;
 const IS_SMOKE_TEST = process.argv.includes('--smoke-test');
+if (IS_SMOKE_TEST) {
+  const smokeProfile = path.join(app.getPath('temp'), 'cozy-fi-smoke-profile');
+  fs.mkdirSync(smokeProfile, { recursive: true });
+  app.setPath('userData', smokeProfile);
+}
 const SMOKE_ARTWORK_URL = IS_SMOKE_TEST ? (process.env.COZY_SMOKE_ARTWORK_URL || '') : '';
 const TRUSTED_RENDERER_URL = pathToFileURL(path.join(__dirname, 'index.html')).toString();
 const TRUSTED_SIDE_PLAYER_URL = pathToFileURL(path.join(__dirname, 'mini-player.html')).toString();
@@ -100,11 +107,14 @@ let clientId = '';
 let deviceId = null;
 let externalDeviceId = null;
 let playbackPreference = 'auto';
+let localAudioOutputDevice = '';
 let detectedSpotifyProduct = null;
 let playbackCapabilityState = 'disconnected';
 let playbackCapabilityReason = '';
 let externalPlaybackControlAvailable = null;
 let externalBlockedDeviceId = null;
+let localAudioOutputProbe = null;
+let pendingLocalAudioOutputRestart = null;
 let sidePlayerPinned = true;
 let sidePlayerBounds = null;
 let sidePlayerBoundsSaveTimer = null;
@@ -122,9 +132,15 @@ let playbackIpcChain = Promise.resolve();
 let playerStateRead = null;
 let playerStateCache = null;
 let playerStateReadAt = 0;
+function invalidatePlayerState() {
+  playerStateRead = null;
+  playerStateCache = null;
+  playerStateReadAt = 0;
+}
 let externalPlayerStateRead = null;
 let externalPlayerStateCache = null;
 let externalPlayerStateReadAt = 0;
+let externalPlaybackGeneration = 0;
 let queueMaintenanceInterval = null;
 const playbackQueue = new PlaybackQueue({
   request: (...args) => fetchWebApi(...args),
@@ -150,8 +166,9 @@ async function readCurrentPlayback() {
   if (Date.now() - playerStateReadAt < 2500) return playerStateCache;
   if (playerStateRead) return playerStateRead;
   const generation = authSessionGeneration;
+  const sourceDevice = deviceId;
   const request = playbackQueue.observe().then(state => {
-    if (generation !== authSessionGeneration) return null;
+    if (generation !== authSessionGeneration || deviceId !== sourceDevice || playerStateRead !== request) return null;
     playerStateCache = state;
     playerStateReadAt = Date.now();
     return state;
@@ -175,8 +192,9 @@ async function readExternalPlayback(force = false) {
   if (!force && Date.now() - externalPlayerStateReadAt < 1500) return externalPlayerStateCache;
   if (externalPlayerStateRead) return externalPlayerStateRead;
   const generation = authSessionGeneration;
+  const playbackGeneration = externalPlaybackGeneration;
   const request = fetchWebApi('v1/me/player?additional_types=episode').then(state => {
-    if (generation !== authSessionGeneration) return null;
+    if (generation !== authSessionGeneration || playbackGeneration !== externalPlaybackGeneration) return null;
     const activeDevice = state?.device;
     if (activeDevice?.id && !activeDevice.is_restricted) {
       externalDeviceId = activeDevice.id;
@@ -199,7 +217,9 @@ async function readExternalPlayback(force = false) {
     return state || null;
   })
     .catch(error => {
-      if (isPlaybackRestrictionError(error)) markExternalPlaybackRestriction(error);
+      if (playbackGeneration === externalPlaybackGeneration && isPlaybackRestrictionError(error)) {
+        markExternalPlaybackRestriction(error);
+      }
       throw error;
     });
   externalPlayerStateRead = request;
@@ -208,15 +228,30 @@ async function readExternalPlayback(force = false) {
 }
 
 async function ensureExternalPlaybackDevice() {
+  const selectedDeviceId = externalDeviceId;
   const state = await readExternalPlayback(true);
   if (state?.device?.is_restricted) {
     const error = new Error('Spotify marked the active device as restricted.');
     error.status = 403;
     throw error;
   }
-  if (!state?.device?.id) throw new Error('Open Spotify and select an active device before controlling playback from Cozy-Fi.');
-  externalDeviceId = state.device.id;
-  return externalDeviceId;
+  if (state?.device?.id) {
+    externalDeviceId = state.device.id;
+    return externalDeviceId;
+  }
+  // Spotify can briefly report no active device immediately after a transfer.
+  // Reuse the user-selected Connect device when it is still available instead
+  // of losing the selection during that propagation window.
+  if (selectedDeviceId) {
+    const available = await getSpotifyPlaybackDevices();
+    const selected = available.devices.find(device => device.id === selectedDeviceId);
+    if (selected && !selected.isRestricted) {
+      externalDeviceId = selected.id;
+      externalPlaybackControlAvailable = true;
+      return selected.id;
+    }
+  }
+  throw new Error('Open Spotify and select an active device before controlling playback from Cozy-Fi.');
 }
 
 async function adoptExternalPlaybackQueue() {
@@ -238,6 +273,8 @@ function markExternalPlaybackRestriction(error) {
   externalBlockedDeviceId = externalDeviceId || externalPlayerStateCache?.device?.id || null;
   externalPlaybackControlAvailable = false;
   externalDeviceId = null;
+  externalPlaybackGeneration += 1;
+  externalPlayerStateRead = null;
   externalPlayerStateCache = null;
   externalPlayerStateReadAt = 0;
   setPlaybackCapability('external', 'Spotify did not allow Cozy-Fi to control this playback device. Premium playback and an unrestricted device are required.');
@@ -256,7 +293,7 @@ function playbackCommand(operation) {
   const generation = authSessionGeneration;
   const run = () => {
     if (generation !== authSessionGeneration) throw new Error('The Spotify session changed.');
-    return Promise.resolve(operation()).finally(() => { playerStateReadAt = 0; });
+    return Promise.resolve(operation()).finally(invalidatePlayerState);
   };
   const result = playbackIpcChain.then(run, run);
   playbackIpcChain = result.catch(() => {});
@@ -327,6 +364,7 @@ function loadConfig() {
     playbackPreference = PLAYBACK_PREFERENCES.has(data.playbackPreference)
       ? data.playbackPreference
       : 'auto';
+    localAudioOutputDevice = normalizeAudioOutputName(data.localAudioOutputDevice) || '';
     sidePlayerPinned = data.sidePlayerPinned !== false;
     sidePlayerBounds = normalizeSidePlayerBounds(data.sidePlayerBounds);
     // Drop the original app's plain Client Secret and short-lived access token.
@@ -340,9 +378,10 @@ function saveConfig() {
   if (IS_SMOKE_TEST) return;
   try {
     fs.writeFileSync(configPath, JSON.stringify({
-      version: 4,
+      version: 5,
       clientId,
       playbackPreference,
+      localAudioOutputDevice: localAudioOutputDevice || null,
       sidePlayerPinned,
       sidePlayerBounds,
       refreshToken: encodeStoredSecret(refreshToken)
@@ -382,6 +421,12 @@ function normalizeQuery(value) {
 function normalizePlaybackPreference(value) {
   const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
   if (!PLAYBACK_PREFERENCES.has(normalized)) throw new Error('Invalid playback mode.');
+  return normalized;
+}
+
+function normalizeLocalAudioOutputDevice(value) {
+  const normalized = normalizeAudioOutputName(value);
+  if (normalized === null) throw new Error('Invalid local audio output device.');
   return normalized;
 }
 
@@ -1452,6 +1497,7 @@ function closeAuthResources() {
   if (authFlow && !authFlow.completed && !authFlow.canceled) {
     authFlow.canceled = true;
     authSessionGeneration += 1;
+    invalidatePlayerState();
   }
   if (authCallbackServer) {
     if (authCallbackServer.listening) authCallbackServer.close();
@@ -1563,6 +1609,7 @@ async function startSpotifyLogin(rawClientId) {
   }
   clientId = nextClientId;
   saveConfig();
+  invalidatePlayerState();
   const flowGeneration = ++authSessionGeneration;
 
   const codeVerifier = crypto.randomBytes(64).toString('base64url');
@@ -1660,6 +1707,7 @@ async function startSpotifyLogin(rawClientId) {
     if (!completed && closingFlow && !closingFlow.canceled) {
       closingFlow.canceled = true;
       authSessionGeneration += 1;
+      invalidatePlayerState();
       sendToRenderer('spotify-connection-error', 'Spotify sign-in was canceled.');
     }
     if (authCallbackServer?.listening) authCallbackServer.close();
@@ -1706,6 +1754,268 @@ function resolveLibrespotPath() {
   return binaryPath;
 }
 
+function localAudioOutputState(devices = []) {
+  const safeDevices = (Array.isArray(devices) ? devices : [])
+    .map(device => {
+      const name = normalizeAudioOutputName(device?.name);
+      return name ? { name, isDefault: Boolean(device?.isDefault) } : null;
+    })
+    .filter(Boolean);
+  return {
+    selectedDevice: localAudioOutputDevice || null,
+    defaultDevice: safeDevices.find(device => device.isDefault)?.name || null,
+    devices: safeDevices
+  };
+}
+
+function listLocalAudioOutputs() {
+  if (localAudioOutputProbe) return localAudioOutputProbe;
+  let binaryPath;
+  try {
+    binaryPath = resolveLibrespotPath();
+  } catch (error) {
+    return Promise.reject(error);
+  }
+
+  const probe = new Promise((resolve, reject) => {
+    let child = null;
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const finish = (error, devices) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (error) reject(error);
+      else resolve(devices);
+    };
+    const timeout = setTimeout(() => {
+      try { child?.kill('SIGTERM'); } catch {}
+      finish(new Error('Listing local audio outputs took too long.'));
+    }, LOCAL_AUDIO_OUTPUT_PROBE_TIMEOUT_MS);
+    timeout.unref?.();
+
+    try {
+      child = spawn(binaryPath, [
+        '--backend', 'rodio',
+        '--device=?',
+        '--disable-discovery',
+        '--disable-credential-cache'
+      ], {
+        cwd: path.dirname(binaryPath),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true
+      });
+    } catch (error) {
+      finish(new Error(`Could not inspect local audio outputs: ${error.message}`));
+      return;
+    }
+
+    child.stdout.on('data', chunk => {
+      if (stdout.length < 64 * 1024) stdout += chunk.toString();
+    });
+    child.stderr.on('data', chunk => {
+      if (stderr.length < 16 * 1024) stderr += chunk.toString();
+    });
+    child.on('error', error => finish(new Error(`Could not inspect local audio outputs: ${error.message}`)));
+    child.on('close', code => {
+      if (code !== 0) {
+        const detail = stderr.trim().split(/\r?\n/).at(-1);
+        finish(new Error(`Could not inspect local audio outputs${detail ? `: ${detail}` : '.'}`));
+        return;
+      }
+      finish(null, parseLibrespotAudioDevices(stdout));
+    });
+  });
+  localAudioOutputProbe = probe;
+  void probe.finally(() => {
+    if (localAudioOutputProbe === probe) localAudioOutputProbe = null;
+  }).catch(() => {});
+  return probe;
+}
+
+async function getLocalAudioOutputState() {
+  return localAudioOutputState(await listLocalAudioOutputs());
+}
+
+async function ensureSelectedLocalAudioOutputIsAvailable() {
+  if (!localAudioOutputDevice) return;
+  try {
+    const devices = await listLocalAudioOutputs();
+    if (!devices.length || devices.some(device => device.name === localAudioOutputDevice)) return;
+    const unavailableDevice = localAudioOutputDevice;
+    localAudioOutputDevice = '';
+    saveConfig();
+    const state = localAudioOutputState(devices);
+    sendToRenderer('audio-output-changed', state);
+    sendToRenderer('spotify-playback-error', `${unavailableDevice} is no longer available. Cozy-Fi will use the system default output.`);
+  } catch (error) {
+    console.warn('[Playback] Could not verify the saved local audio output:', error.message);
+  }
+}
+
+async function captureLocalAudioOutputRestart() {
+  if (!deviceId || !librespotProcess || usesExternalPlayback()) return null;
+  try {
+    playerStateReadAt = 0;
+    const state = await readCurrentPlayback();
+    if (!state?.is_playing || !/^spotify:track:[A-Za-z0-9]+$/.test(state.item?.uri || '')) return null;
+    return {
+      positionMs: Math.max(0, Math.floor(Number(state.progress_ms) || 0)),
+      trackUri: state.item.uri
+    };
+  } catch (error) {
+    console.warn('[Playback] Could not preserve playback while changing audio output:', error.message);
+    return null;
+  }
+}
+
+async function restoreLocalAudioOutputRestart(restart) {
+  if (!restart?.trackUri || !deviceId || usesExternalPlayback()) return;
+  try {
+    if (playbackQueue.index >= 0 && playbackQueue.entries.length) {
+      await playbackQueue.restoreOnDevice(restart.positionMs, true);
+      return;
+    }
+    await fetchWebApi(`v1/me/player/play?device_id=${encodeURIComponent(requirePlaybackDevice())}`, 'PUT', {
+      uris: [restart.trackUri],
+      position_ms: restart.positionMs
+    });
+  } catch (error) {
+    console.warn('[Playback] Could not resume after changing audio output:', error.message);
+    sendToRenderer('spotify-playback-error', 'Audio output changed, but Cozy-Fi could not resume the previous song. Press Play to continue.');
+  }
+}
+
+async function setLocalAudioOutputDevice(rawDevice) {
+  const nextDevice = normalizeLocalAudioOutputDevice(rawDevice);
+  const devices = await listLocalAudioOutputs();
+  if (nextDevice && !devices.some(device => device.name === nextDevice)) {
+    throw new Error('That audio output is no longer available. Refresh the list and try again.');
+  }
+  const changed = nextDevice !== localAudioOutputDevice;
+  const shouldRestart = changed && Boolean(deviceId && librespotProcess && !usesExternalPlayback());
+  const restart = shouldRestart ? await captureLocalAudioOutputRestart() : null;
+  localAudioOutputDevice = nextDevice;
+  saveConfig();
+  const state = { ...localAudioOutputState(devices), restarted: shouldRestart };
+  sendToRenderer('audio-output-changed', state);
+  if (shouldRestart) {
+    pendingLocalAudioOutputRestart = restart;
+    spawnLibrespot();
+  }
+  return state;
+}
+
+function normalizeSpotifyPlaybackDevice(value) {
+  const id = typeof value?.id === 'string' ? value.id.trim() : '';
+  if (!id || id.length > 512 || /[\u0000-\u001f\u007f]/.test(id)) return null;
+  const name = typeof value.name === 'string' && value.name.trim()
+    ? value.name.trim().slice(0, 240)
+    : 'Spotify device';
+  const type = typeof value.type === 'string' && value.type.trim()
+    ? value.type.trim().slice(0, 80)
+    : 'device';
+  return {
+    id,
+    name,
+    type,
+    isActive: Boolean(value.is_active),
+    isRestricted: Boolean(value.is_restricted),
+    isPrivateSession: Boolean(value.is_private_session),
+    supportsVolume: Boolean(value.supports_volume),
+    volumePercent: Number.isFinite(Number(value.volume_percent))
+      ? Math.max(0, Math.min(100, Math.round(Number(value.volume_percent))))
+      : null
+  };
+}
+
+function normalizeSpotifyPlaybackDeviceId(value) {
+  const id = typeof value === 'string' ? value.trim() : '';
+  if (!id || id.length > 512 || /[\u0000-\u001f\u007f]/.test(id)) {
+    throw new Error('Invalid Spotify playback device.');
+  }
+  return id;
+}
+
+async function getSpotifyPlaybackDevices() {
+  const data = await fetchWebApi('v1/me/player/devices');
+  const devices = (Array.isArray(data?.devices) ? data.devices : [])
+    .map(normalizeSpotifyPlaybackDevice)
+    .filter(Boolean);
+  return {
+    devices,
+    activeDeviceId: devices.find(device => device.isActive)?.id || null
+  };
+}
+
+async function transferPlaybackToDevice(rawDeviceId) {
+  if (detectedSpotifyProduct === 'free') {
+    throw new Error('Spotify requires Premium to move playback between devices.');
+  }
+  const requestedDeviceId = normalizeSpotifyPlaybackDeviceId(rawDeviceId);
+  const available = await getSpotifyPlaybackDevices();
+  const target = available.devices.find(device => device.id === requestedDeviceId);
+  if (!target) throw new Error('That Spotify device is no longer available. Refresh the list and try again.');
+  if (target.isRestricted) throw new Error('Spotify has marked that device as restricted and it cannot be controlled here.');
+
+  if (target.id === deviceId && !usesExternalPlayback()) {
+    return { ...available, capability: getPlaybackCapability() };
+  }
+
+  let currentPlayback = null;
+  try {
+    currentPlayback = await fetchWebApi('v1/me/player?additional_types=episode');
+  } catch (error) {
+    console.warn('[Playback] Could not read the current state before transferring:', error.message);
+  }
+  await fetchWebApi('v1/me/player', 'PUT', {
+    device_ids: [target.id],
+    play: Boolean(currentPlayback?.is_playing)
+  });
+
+  if (!usesExternalPlayback()) {
+    playbackPreference = 'external';
+    pendingLocalAudioOutputRestart = null;
+    deviceId = null;
+    stopDeviceSync();
+    killLibrespot();
+  } else if (playbackPreference !== 'external') {
+    // A deliberate Connect transfer should stay on the selected remote device
+    // instead of retrying standalone playback on the next app restart.
+    playbackPreference = 'external';
+    pendingLocalAudioOutputRestart = null;
+  }
+  externalDeviceId = target.id;
+  externalPlaybackGeneration += 1;
+  externalPlayerStateRead = null;
+  externalPlaybackControlAvailable = true;
+  externalBlockedDeviceId = null;
+  externalPlayerStateCache = currentPlayback
+    ? {
+      ...currentPlayback,
+      device: {
+        id: target.id,
+        name: target.name,
+        type: target.type,
+        is_active: true,
+        is_restricted: target.isRestricted,
+        is_private_session: target.isPrivateSession,
+        supports_volume: target.supportsVolume,
+        volume_percent: target.volumePercent
+      }
+    }
+    : null;
+  externalPlayerStateReadAt = Date.now();
+  saveConfig();
+  setPlaybackCapability('external', `Playback moved to ${target.name}.`);
+  return {
+    devices: available.devices.map(device => ({ ...device, isActive: device.id === target.id })),
+    activeDeviceId: target.id,
+    capability: getPlaybackCapability()
+  };
+}
+
 async function configurePlaybackForAccount() {
   if (!accessToken) {
     setPlaybackCapability('disconnected');
@@ -1727,6 +2037,9 @@ async function configurePlaybackForAccount() {
   if (playbackPreference === 'external') {
     deviceId = null;
     externalDeviceId = null;
+    externalPlaybackGeneration += 1;
+    externalPlayerStateRead = null;
+    pendingLocalAudioOutputRestart = null;
     externalPlaybackControlAvailable = null;
     externalBlockedDeviceId = null;
     externalPlayerStateCache = null;
@@ -1744,12 +2057,14 @@ async function configurePlaybackForAccount() {
 
   if (detectedSpotifyProduct === 'free') {
     deviceId = null;
+    pendingLocalAudioOutputRestart = null;
     stopDeviceSync();
     killLibrespot();
     setPlaybackCapability('external', 'Spotify reported a Free account; in-app streaming requires Premium.');
     return true;
   }
 
+  await ensureSelectedLocalAudioOutputIsAvailable();
   setPlaybackCapability('starting', 'Checking whether standalone playback is available.');
   return spawnLibrespot();
 }
@@ -1761,6 +2076,8 @@ function spawnLibrespot() {
   }
   deviceId = null;
   externalDeviceId = null;
+  externalPlaybackGeneration += 1;
+  externalPlayerStateRead = null;
   externalPlaybackControlAvailable = null;
   externalBlockedDeviceId = null;
   externalPlayerStateCache = null;
@@ -1813,6 +2130,7 @@ function spawnLibrespot() {
     '--system-cache', playbackCachePath,
     '--disable-discovery'
   ];
+  if (localAudioOutputDevice) args.push(`--device=${localAudioOutputDevice}`);
   if (!usedCachedCredentials) args.push('--enable-oauth');
   console.log(`[Playback] Starting ${DEVICE_NAME}${usedCachedCredentials ? ' with saved local credentials' : ' in one-time authorization mode'}.`);
   if (!usedCachedCredentials) {
@@ -2056,14 +2374,18 @@ function startDeviceSync(expectedProcess, expectedDeviceName, waitingForAuthoriz
       if (!cozyDevice?.id) return;
       const discoveredDeviceId = cozyDevice.id;
       if (!isCurrentSync()) return;
+      invalidatePlayerState();
       deviceId = discoveredDeviceId;
       detectedSpotifyProduct = detectedSpotifyProduct || 'premium';
       librespotRestartAttempts = 0;
+      const localOutputRestart = pendingLocalAudioOutputRestart;
+      pendingLocalAudioOutputRestart = null;
       stopDeviceSync();
       if (playbackAuthProcess === expectedProcess) closePlaybackAuthWindow(true);
       setPlaybackCapability('ready', 'Standalone playback is ready.');
       sendToRenderer('spotify-device-ready', { name: DEVICE_NAME });
       startDeviceHealthCheck(expectedProcess, expectedDeviceName, discoveredDeviceId);
+      if (localOutputRestart) void restoreLocalAudioOutputRestart(localOutputRestart);
     } catch (error) {
       console.warn('[Playback] Device discovery is still waiting:', error.message);
     } finally {
@@ -2076,13 +2398,16 @@ function startDeviceSync(expectedProcess, expectedDeviceName, waitingForAuthoriz
 
 function logoutSession() {
   authSessionGeneration += 1;
+  invalidatePlayerState();
   playbackQueue.reset();
+  pendingLocalAudioOutputRestart = null;
   refreshPromise = null;
   accessToken = '';
   refreshToken = '';
   accessTokenExpiresAt = 0;
   deviceId = null;
   externalDeviceId = null;
+  externalPlaybackGeneration += 1;
   externalPlaybackControlAvailable = null;
   externalBlockedDeviceId = null;
   externalPlayerStateRead = null;
@@ -2320,7 +2645,40 @@ async function runSmokeTest() {
         });
         document.querySelector('[data-theme="morning-lo-fi"]').click();
         activate('home');
+        const density = document.getElementById('compact-track-toggle');
+        if (density.checked) density.click();
+        density.click();
+        const compactRows = document.body.classList.contains('compact-tracks');
+        density.click();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true }));
+        const searchShortcut = document.activeElement === document.getElementById('main-search-input');
+        const playlistDialog = document.getElementById('playlist-dialog');
+        playlistDialog.showModal();
+        document.getElementById('playlist-name').value = '   ';
+        document.getElementById('playlist-form').requestSubmit();
+        const playlistValidation = playlistDialog.open && Boolean(document.getElementById('playlist-error').textContent);
+        document.getElementById('playlist-cancel').click();
+        const demo = Object.create(window.SearchManager.prototype);
+        let queued = [];
+        demo.spotify = {
+          isAuthenticated: true, canControlPlayback: true,
+          playTracks: async songs => { queued = songs; },
+          getRecommendations: async () => ({
+            favorites: ['a', 'b', 'c'].map(id => ({
+              id, uri: 'spotify:track:' + id, name: 'Coffee and a long song title ' + id,
+              artists: [{ name: 'Artist' }], external_urls: { spotify: 'https://open.spotify.com' }
+            })),
+            history: []
+          })
+        };
+        demo.discovery = new window.CozyDiscovery.Discovery(demo.spotify);
+        demo.onTrackSelectCallback = () => {};
+        document.getElementById('mix-mode').value = 'blend';
+        await demo.refreshMix();
+        document.querySelectorAll('#mix-tracks .play-row-btn')[1]?.click();
         const checks = {
+          compactRows, searchShortcut, playlistValidation: playlistValidation && !playlistDialog.open,
+          mix: queued.map(track => track.id).join('') === 'bc' && viewFits('home'),
           title: document.title === 'Cozy-Fi',
           api: Boolean(window.cozyApi),
           home: document.getElementById('view-home').classList.contains('active'),
@@ -2332,8 +2690,13 @@ async function runSmokeTest() {
           glassTheme: glassThemePreview,
           glassFullRange,
           sidePlayerToggle: Boolean(document.getElementById('side-player-toggle')),
-          pagination: ['liked-tracks-pagination', 'library-grid-pagination', 'search-pagination'].every(id => Boolean(document.getElementById(id))),
-          capability: Boolean(capability && typeof capability.mode === 'string' && typeof capability.preference === 'string'),
+           pagination: ['liked-tracks-pagination', 'library-grid-pagination', 'search-pagination'].every(id => Boolean(document.getElementById(id))),
+           audioRouting: ['local-audio-output-select', 'refresh-local-audio-output', 'spotify-device-select', 'refresh-spotify-devices']
+             .every(id => Boolean(document.getElementById(id))) &&
+             typeof window.cozyApi.spotify.getLocalAudioOutputs === 'function' &&
+             typeof window.cozyApi.spotify.getPlaybackDevices === 'function' &&
+             typeof window.cozyApi.spotify.transferPlayback === 'function',
+           capability: Boolean(capability && typeof capability.mode === 'string' && typeof capability.preference === 'string'),
           appearanceApi: Boolean(
             appearanceSupport && typeof appearanceSupport.nativeBackdrop === 'boolean' &&
             typeof appearanceSupport.label === 'string'
@@ -2824,7 +3187,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('get-auth-status', async () => Boolean(await ensureAccessToken()));
-  ipcMain.handle('get-public-config', () => ({ clientId, playbackPreference }));
+  ipcMain.handle('get-public-config', () => ({ clientId, playbackPreference, localAudioOutputDevice: localAudioOutputDevice || null }));
   ipcMain.handle('get-network-status', () => networkStatus());
   ipcMain.handle('network-reconnected', async () => {
     publishNetwork(null);
@@ -2834,6 +3197,14 @@ function registerIpcHandlers() {
   ipcMain.handle('appearance-get-support', () => getGlassAppearanceSupport());
   ipcMain.handle('theme-resolve-artwork', (_event, rawUrl) => resolveSidePlayerArtwork(rawUrl));
   ipcMain.handle('get-playback-capability', () => getPlaybackCapability());
+  ipcMain.handle('get-local-audio-outputs', () => getLocalAudioOutputState());
+  ipcMain.handle('set-local-audio-output', (_event, rawDevice) => (
+    playbackCommand(() => setLocalAudioOutputDevice(rawDevice))
+  ));
+  ipcMain.handle('get-playback-devices', () => getSpotifyPlaybackDevices());
+  ipcMain.handle('transfer-playback', (_event, rawDeviceId) => (
+    playbackCommand(() => transferPlaybackToDevice(rawDeviceId))
+  ));
   ipcMain.handle('set-playback-preference', async (_event, rawPreference) => {
     playbackPreference = normalizePlaybackPreference(rawPreference);
     if (playbackPreference === 'external') playbackQueue.reset();
@@ -2902,19 +3273,21 @@ function registerIpcHandlers() {
     const data = await fetchWebApi('v1/me/top/tracks?time_range=medium_term&limit=20');
     return Array.isArray(data?.items) ? data.items : [];
   });
-  ipcMain.handle('get-personalized-tracks', async (_event, rawSeedId) => {
-    const seedId = rawSeedId ? normalizeSpotifyId(rawSeedId, 'track ID') : '';
-    const [top, recent] = await Promise.all([
+  ipcMain.handle('get-personalized-tracks', async () => {
+    const generation = authSessionGeneration;
+    const [top, recent] = await Promise.allSettled([
       fetchWebApi('v1/me/top/tracks?time_range=short_term&limit=20'),
       fetchWebApi('v1/me/player/recently-played?limit=20')
     ]);
-    const combined = [
-      ...(Array.isArray(top?.items) ? top.items : []),
-      ...(Array.isArray(recent?.items) ? recent.items.map(entry => entry?.track) : [])
-    ].filter(Boolean);
-    const unique = new Map(combined.map(track => [track.id, track]));
-    if (seedId) unique.delete(seedId);
-    return Array.from(unique.values()).slice(0, 10);
+    if (generation !== authSessionGeneration) throw new Error('Spotify session changed.');
+    if (top.status === 'rejected' && recent.status === 'rejected') throw top.reason;
+    const favorites = top.value?.items || [];
+    const history = (recent.value?.items || []).map(entry => entry?.track);
+    if (!favorites.length && !history.length) {
+      const saved = await fetchWebApi('v1/me/tracks?limit=20');
+      favorites.push(...(saved?.items || []).map(entry => entry?.track));
+    }
+    return { favorites, history };
   });
   ipcMain.handle('get-similar-tracks', async (_event, rawSeedId) => {
     const seedId = normalizeSpotifyId(rawSeedId, 'track ID');

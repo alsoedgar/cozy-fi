@@ -16,22 +16,17 @@ class SearchManager {
     this.searchPage = 1;
     this.currentQuery = '';
 
+    this.discovery = new window.CozyDiscovery.Discovery(this.spotify);
     this.init();
   }
 
   init() {
-    this.renderSuggestions();
-
-    // Initial load - show recommendations or presentable empty placeholders
-    this.triggerSearch('');
-
-    let debounceTimeout;
     this.searchInput.addEventListener('input', (e) => {
-      clearTimeout(debounceTimeout);
+      clearTimeout(this.debounceTimeout);
       // Invalidate any slower request immediately, before the debounce fires.
       this.searchGeneration += 1;
       const query = e.target.value.trim();
-      debounceTimeout = setTimeout(() => {
+      this.debounceTimeout = setTimeout(() => {
         this.triggerSearch(query);
       }, 300);
     });
@@ -39,8 +34,58 @@ class SearchManager {
 
   async refresh() {
     document.querySelector('.search-suggestions-container')?.remove();
-    await this.renderSuggestions();
-    await this.triggerSearch(this.searchInput.value.trim());
+    await Promise.all([this.renderSuggestions(), this.triggerSearch(this.searchInput.value.trim())]);
+  }
+
+  reset() {
+    clearTimeout(this.debounceTimeout);
+    this.searchGeneration++;
+    this.suggestionsGeneration++;
+    this.searchInput.value = '';
+    this.resultsContainer.replaceChildren();
+    this.recommendationsGrid.replaceChildren();
+    document.querySelector('.search-suggestions-container')?.remove();
+    this.hidePagination();
+    this.discovery.offset = 0;
+  }
+
+  async refreshMix(refresh = false) {
+    const generation = this.mixGeneration = (this.mixGeneration || 0) + 1;
+    const section = document.getElementById('home-mix');
+    const list = document.getElementById('mix-tracks');
+    const note = document.getElementById('mix-note');
+    const button = document.getElementById('mix-refresh');
+    const mode = document.getElementById('mix-mode').value;
+    section.hidden = !this.spotify.isAuthenticated;
+    this.mixTracks = [];
+    list.replaceChildren();
+    button.disabled = false;
+    if (section.hidden) return;
+    button.disabled = true;
+    note.textContent = 'Finding songs…';
+    try {
+      const songs = await this.discovery.load(mode, refresh);
+      if (generation !== this.mixGeneration) return;
+      this.mixTracks = songs.slice(0, 10);
+      const descriptions = {
+        blend: 'Your favorites and recent plays. Pick a song to play from there.',
+        recent: 'Your latest listens, most recent first.',
+        discover: 'More from artists you play, skipping songs in your current blend.'
+      };
+      note.textContent = songs.length ? descriptions[mode]
+        : 'No songs here yet. Try another mix or find a song in Search.';
+      this.renderMix();
+    } catch {
+      if (generation === this.mixGeneration) note.textContent = 'Couldn’t load this mix. Check your connection and refresh.';
+    } finally {
+      if (generation === this.mixGeneration) button.disabled = false;
+    }
+  }
+
+  renderMix() {
+    const list = document.getElementById('mix-tracks');
+    list.replaceChildren();
+    this.appendTrackRows(this.mixTracks || [], list);
   }
 
   async renderSuggestions() {
@@ -92,6 +137,8 @@ class SearchManager {
   }
 
   async triggerSearch(query, requestedPage = 1) {
+    clearTimeout(this.debounceTimeout);
+    document.getElementById('search-sub-title').hidden = Boolean(query);
     const searchGeneration = ++this.searchGeneration;
     if (!query) {
       this.currentQuery = '';
@@ -105,20 +152,14 @@ class SearchManager {
       if (this.spotify.isAuthenticated) {
         this.renderRecommendationsSkeletons();
         try {
-          const topTracks = await this.spotify.getTopTracks();
+          const songs = await this.discovery.load('blend');
           if (searchGeneration !== this.searchGeneration) return;
-          if (topTracks && topTracks.length > 0) {
-            const seedId = topTracks[0].id;
-            const recommendations = await this.spotify.getRecommendations(seedId);
-            if (searchGeneration !== this.searchGeneration) return;
-            this.renderRecommendations(recommendations.length ? recommendations : topTracks);
-          } else {
-            this.renderRecommendationsPlaceholders();
-          }
+          if (songs.length) this.renderRecommendations(songs);
+          else this.showEmptyRecommendations('Play or like some songs to personalize this space.');
         } catch (e) {
           if (searchGeneration !== this.searchGeneration) return;
           console.error(e);
-          this.renderRecommendationsPlaceholders();
+          this.showEmptyRecommendations("Couldn’t load recommendations. You can still search.");
         }
       } else {
         this.renderRecommendationsPlaceholders();
@@ -173,36 +214,26 @@ class SearchManager {
       return;
     }
 
-    if (this.searchPage > 1) {
-      this.renderTracksList(searchResults, `SEARCH RESULTS FOR "${query.toUpperCase()}"`);
-      this.renderSearchPagination(searchTotal, this.searchPage, query);
-      return;
-    }
+    this.renderTracksList(searchResults, `SEARCH RESULTS FOR "${query.toUpperCase()}"`);
+    this.renderSearchPagination(searchTotal, this.searchPage, query);
+  }
 
-    // Fetch related/recommended tracks based on the first matching track to show related songs
-    try {
-      const seedTrackId = searchResults[0].id;
-      const relatedTracks = await this.spotify.getRecommendations(seedTrackId);
-      if (searchGeneration !== this.searchGeneration) return;
-      this.renderSearchAndRelated(searchResults, relatedTracks, query);
-      this.renderSearchPagination(searchTotal, this.searchPage, query);
-    } catch (err) {
-      if (searchGeneration !== this.searchGeneration) return;
-      console.warn('Failed to load related recommendations, showing search matches only:', err);
-      this.renderTracksList(searchResults, `SEARCH RESULTS FOR "${query.toUpperCase()}"`);
-      this.renderSearchPagination(searchTotal, this.searchPage, query);
-    }
+  showEmptyRecommendations(message) {
+    this.recommendationsGrid.removeAttribute('aria-busy');
+    this.recommendationsGrid.textContent = message;
   }
 
   renderRecommendations(tracks) {
     this.recommendationsGrid.innerHTML = '';
     this.recommendationsGrid.removeAttribute('aria-busy');
 
-    (Array.isArray(tracks) ? tracks : []).filter(Boolean).slice(0, 4).forEach(track => {
-      const canControl = this.spotify.canControlPlayback ?? !this.spotify.isExternalPlayback;
+    const songs = tracks.slice(0, 4);
+    songs.forEach((track, index) => {
+      const canControl = this.spotify.canControlPlayback;
+      const linkOnly = this.spotify.isExternalPlayback && !canControl;
       const card = document.createElement('div');
       card.className = 'playlist-grid-card';
-      const coverUrl = this.safeImageUrl(track.album?.images?.[0]?.url);
+      const coverUrl = this.safeImageUrl(track.album?.images?.[1]?.url || track.album?.images?.[0]?.url);
       const trackName = this.escapeHtml(track.name || 'Unknown Track');
       const artistName = this.escapeHtml(track.artists?.[0]?.name || 'Unknown Artist');
 
@@ -216,7 +247,7 @@ class SearchManager {
         </div>
         <div class="playlist-grid-title" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size:0.85rem; font-weight:700;">${trackName}</div>
         <div class="playlist-grid-desc" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size:0.75rem; color:var(--text-secondary);">${artistName}</div>
-        <button class="play-card-btn" data-play-action>${canControl ? 'PLAY' : 'OPEN'}</button>
+        <button class="play-card-btn" data-play-action>${linkOnly ? 'OPEN' : 'PLAY'}</button>
         ${canControl ? '<button class="add-queue-row-btn">+ QUEUE</button>' : ''}
         ${track.external_urls?.spotify ? '<button class="open-spotify-card-btn">OPEN IN SPOTIFY</button>' : ''}
       `;
@@ -227,12 +258,12 @@ class SearchManager {
       });
       const playButton = card.querySelector('.play-card-btn');
       this.bindQueueButton(card, track);
-      playButton.setAttribute('aria-label', `${canControl ? 'Play' : 'Open'} ${track.name || 'track'}`);
+      playButton.setAttribute('aria-label', `${linkOnly ? 'Open' : 'Play'} ${track.name || 'track'}`);
       card.querySelector('.open-spotify-card-btn')?.setAttribute('aria-label', `Open ${track.name || 'track'} in Spotify`);
 
       const playCard = async () => {
         try {
-          const result = await this.spotify.playTrack(track.uri);
+          const result = await this.spotify.playTracks(songs.slice(index));
           this.onTrackSelectCallback(this.toDisplayTrack(track), true, Boolean(result?.external));
         } catch (error) {
           console.error('Could not start Spotify playback:', error);
@@ -269,40 +300,6 @@ class SearchManager {
     }
   }
 
-  renderSearchAndRelated(searchResults, relatedTracks, query) {
-    this.resultsContainer.innerHTML = '';
-    this.resultsContainer.removeAttribute('aria-busy');
-
-    // 1. Render Search Matches Header
-    const searchHeader = document.createElement('div');
-    searchHeader.style.width = '100%';
-    searchHeader.style.fontFamily = "'Space Mono', monospace";
-    searchHeader.style.fontWeight = '700';
-    searchHeader.style.fontSize = '0.9rem';
-    searchHeader.style.marginBottom = '16px';
-    searchHeader.style.borderBottom = '2px solid var(--border-color)';
-    searchHeader.style.paddingBottom = '6px';
-    searchHeader.textContent = `SEARCH RESULTS FOR "${query.toUpperCase()}"`;
-    this.resultsContainer.appendChild(searchHeader);
-
-    this.appendTrackRows(searchResults);
-
-    // 2. Render Related Songs Header
-    const relatedHeader = document.createElement('div');
-    relatedHeader.style.width = '100%';
-    relatedHeader.style.fontFamily = "'Space Mono', monospace";
-    relatedHeader.style.fontWeight = '700';
-    relatedHeader.style.fontSize = '0.9rem';
-    relatedHeader.style.marginTop = '24px';
-    relatedHeader.style.marginBottom = '16px';
-    relatedHeader.style.borderBottom = '2px solid var(--border-color)';
-    relatedHeader.style.paddingBottom = '6px';
-    relatedHeader.textContent = 'MORE FROM YOUR RECENT LISTENING';
-    this.resultsContainer.appendChild(relatedHeader);
-
-    this.appendTrackRows((Array.isArray(relatedTracks) ? relatedTracks : []).slice(0, 5));
-  }
-
   renderTracksList(tracks, headerTitle) {
     this.resultsContainer.innerHTML = '';
     this.resultsContainer.removeAttribute('aria-busy');
@@ -335,10 +332,13 @@ class SearchManager {
     });
   }
 
-  appendTrackRows(tracks) {
-    (Array.isArray(tracks) ? tracks : []).filter(Boolean).forEach(track => {
-      const canControl = this.spotify.canControlPlayback ?? !this.spotify.isExternalPlayback;
-      const coverUrl = this.safeImageUrl(track.album?.images?.[0]?.url);
+  appendTrackRows(tracks, container = this.resultsContainer) {
+    const songs = window.CozyDiscovery.playableSongs([tracks]);
+    if (tracks.length && !songs.length) container.append('No playable songs on this page.');
+    songs.forEach((track, index) => {
+      const canControl = this.spotify.canControlPlayback;
+      const linkOnly = this.spotify.isExternalPlayback && !canControl;
+      const coverUrl = this.safeImageUrl(track.album?.images?.at(-1)?.url);
       const trackName = this.escapeHtml(track.name || 'Unknown Track');
       const artistNames = this.escapeHtml(Array.isArray(track.artists) ? track.artists.map(a => a.name).join(', ') : 'Unknown Artist');
 
@@ -365,7 +365,7 @@ class SearchManager {
           </div>
         </div>
         <div class="track-row-actions">
-          <button class="play-row-btn" data-play-action>${canControl ? 'PLAY' : 'OPEN'}</button>
+          <button class="play-row-btn" data-play-action>${linkOnly ? 'OPEN' : 'PLAY'}</button>
           ${canControl ? '<button class="add-queue-row-btn">+ QUEUE</button>' : ''}
           ${track.external_urls?.spotify ? '<button class="open-spotify-row-btn">SPOTIFY</button>' : ''}
           <div class="liked-track-duration">${track.duration_ms ? this.formatMs(track.duration_ms) : '0:00'}</div>
@@ -378,12 +378,12 @@ class SearchManager {
         this.spotify.openExternal(track.external_urls.spotify).catch(error => console.error(error));
       });
       const playButton = row.querySelector('.play-row-btn');
-      playButton.setAttribute('aria-label', `${canControl ? 'Play' : 'Open'} ${track.name || 'track'}`);
+      playButton.setAttribute('aria-label', `${linkOnly ? 'Open' : 'Play'} ${track.name || 'track'}`);
       row.querySelector('.open-spotify-row-btn')?.setAttribute('aria-label', `Open ${track.name || 'track'} in Spotify`);
 
       const playRow = async () => {
         try {
-          const result = await this.spotify.playTrack(track.uri);
+          const result = await this.spotify.playTracks(songs.slice(index));
           this.onTrackSelectCallback(this.toDisplayTrack(track), true, Boolean(result?.external));
         } catch (error) {
           console.error('Could not start Spotify playback:', error);
@@ -394,7 +394,7 @@ class SearchManager {
         if (!event.target.closest('button')) playRow();
       });
 
-      this.resultsContainer.appendChild(row);
+      container.appendChild(row);
     });
   }
 
@@ -427,7 +427,7 @@ class SearchManager {
 
   renderSearchPagination(totalItems, page, query) {
     if (!this.paginationEl) return;
-    const totalPages = Math.max(1, Math.ceil(totalItems / this.searchPageSize));
+    const totalPages = Math.max(1, Math.ceil(Math.min(totalItems, 1000) / this.searchPageSize));
     if (totalPages <= 1) {
       this.hidePagination();
       return;

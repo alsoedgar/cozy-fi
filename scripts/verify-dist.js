@@ -60,7 +60,7 @@ function sha256(filePath) {
     assert(!entries.some(entry => entry.includes(forbidden)), `Forbidden release content found: ${forbidden}`);
   }
   for (const required of [
-    '/main.js', '/preload.js', '/mini-player.html', '/mini-player.css',
+    '/main.js', '/preload.js', '/js/discovery.js', '/js/audio-output.js', '/mini-player.html', '/mini-player.css',
     '/player-extras.css', '/js/playback-queue.js', '/js/queue-panel.js', '/js/network.js',
     '/js/mini-player.js', '/js/playback-context.js', '/js/lyrics.js', '/librespot-checksums.json', '/README.md',
     '/PRIVACY.md', '/THIRD_PARTY_NOTICES.md'

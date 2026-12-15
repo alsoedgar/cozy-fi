@@ -36,6 +36,14 @@ class RenderEngine {
   }
 
   clearCache() {
+    this.currentRenderedQueue = [];
+    this.currentContextUri = null;
+    this.currentTrackContext = null;
+    this.libraryItems = [];
+    this.likedListEl?.replaceChildren();
+    this.playlistsGridEl?.querySelectorAll(':scope > :not(#create-playlist-btn)').forEach(child => child.remove());
+    document.querySelector('.liked-title').textContent = 'Liked Songs';
+    document.querySelector('.liked-meta').textContent = '';
     this.recentRenderGeneration += 1;
     this.trackRenderGeneration += 1;
     this.libraryRenderGeneration += 1;

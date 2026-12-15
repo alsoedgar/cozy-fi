@@ -67,7 +67,10 @@ class SpotifyClient {
   setAuthenticated(status) {
     const changed = this.isAuthenticated !== Boolean(status);
     this.isAuthenticated = Boolean(status);
-    if (changed) this.sessionGeneration += 1;
+    if (changed) {
+      this.sessionGeneration += 1;
+      this.listening = null;
+    }
     if (changed && this.onAuthStatusChangeCallback) {
       this.onAuthStatusChangeCallback(this.isAuthenticated);
     }
@@ -124,10 +127,38 @@ class SpotifyClient {
   }
 
   enqueuePlaybackCommand(operation) {
-    const run = () => this.withCurrentSession(operation);
+    const session = this.sessionGeneration;
+    const run = () => this.withCurrentSession(async () => {
+      if (session !== this.sessionGeneration) throw new Error('Spotify session changed.');
+      return operation();
+    });
     const result = this.playbackCommandChain.then(run, run);
     this.playbackCommandChain = result.catch(() => undefined);
     return result;
+  }
+
+  async startPlayback(operation) {
+    // A saved local player can take several seconds to appear in Connect.
+    if (this.playbackCapability.mode === 'starting') {
+      const session = this.sessionGeneration;
+      window.showCozyStatus?.('Waiting for Cozy-Fi Player…');
+      await new Promise((resolve, reject) => {
+        const finish = error => {
+          clearTimeout(timer);
+          this.playbackCapabilityCallbacks.delete(onChange);
+          if (error) reject(error);
+          else resolve();
+        };
+        const onChange = capability => {
+          if (capability.mode !== 'starting') finish();
+        };
+        const timer = setTimeout(() => finish(new Error('Cozy-Fi Player is still starting. Check Settings and try again.')), 12000);
+        this.playbackCapabilityCallbacks.add(onChange);
+      });
+      if (!this.isAuthenticated || session !== this.sessionGeneration) throw new Error('Spotify session changed.');
+      if (!this.isStandalonePlayback) throw new Error('Local playback is unavailable. Check the player in Settings.');
+    }
+    return operation();
   }
 
   onAuthStatusChange(callback) {
@@ -162,13 +193,29 @@ class SpotifyClient {
   getAlbumTracks(albumId) { return this.bridge.spotify.getAlbumTracks(albumId); }
   getLikedTracks() { return this.bridge.spotify.getLikedTracks(); }
   getTopTracks() { return this.bridge.spotify.getTopTracks(); }
-  getRecommendations(seedId) { return this.bridge.spotify.getPersonalizedTracks(seedId); }
+  getRecommendations(refresh = false) {
+    if (!refresh && this.listening?.expires > Date.now()) return this.listening.request;
+    const request = this.bridge.spotify.getPersonalizedTracks();
+    this.listening = { request, expires: Date.now() + 120000 };
+    request.catch(() => {
+      if (this.listening?.request === request) this.listening = null;
+    });
+    return request;
+  }
   getSimilarTracks(seedId) { return this.bridge.spotify.getSimilarTracks(seedId); }
   search(query, offset = 0) { return this.bridge.spotify.search(query, offset); }
   createPlaylist(_userId, name) { return this.withCurrentSession(() => this.bridge.spotify.createPlaylist(name)); }
   openExternal(url) { return this.bridge.spotify.openExternal(url); }
   getMyPlayerState() { return this.bridge.spotify.getPlayerState(); }
   getPlaybackCapability() { return this.bridge.spotify.getPlaybackCapability(); }
+  getLocalAudioOutputs() { return this.bridge.spotify.getLocalAudioOutputs(); }
+  setLocalAudioOutput(deviceName) { return this.bridge.spotify.setLocalAudioOutput(deviceName); }
+  getPlaybackDevices() { return this.withCurrentSession(() => this.bridge.spotify.getPlaybackDevices()); }
+  async transferPlayback(deviceId) {
+    const result = await this.enqueuePlaybackCommand(() => this.bridge.spotify.transferPlayback(deviceId));
+    if (result?.capability) this.setPlaybackCapability(result.capability);
+    return result;
+  }
   async setPlaybackPreference(preference) {
     const capability = await this.bridge.spotify.setPlaybackPreference(preference);
     this.setPlaybackCapability(capability);
@@ -177,11 +224,11 @@ class SpotifyClient {
   getQueue() { return this.bridge.spotify.getQueue(); }
   editQueue(action, value, revision) { return this.enqueuePlaybackCommand(() => this.bridge.spotify.editQueue(action, value, revision)); }
   onQueueChanged(callback) { return this.bridge.spotify.onQueueChanged(callback); }
-  playTrack(trackUri) { return this.enqueuePlaybackCommand(() => this.bridge.spotify.playTrack(trackUri)); }
-  playTracks(trackUris) { return this.enqueuePlaybackCommand(() => this.bridge.spotify.playTracks(trackUris)); }
-  playContext(contextUri, offset) { return this.enqueuePlaybackCommand(() => this.bridge.spotify.playContext(contextUri, offset)); }
+  playTrack(trackUri) { return this.enqueuePlaybackCommand(() => this.startPlayback(() => this.bridge.spotify.playTrack(trackUri))); }
+  playTracks(trackUris) { return this.enqueuePlaybackCommand(() => this.startPlayback(() => this.bridge.spotify.playTracks(trackUris))); }
+  playContext(contextUri, offset) { return this.enqueuePlaybackCommand(() => this.startPlayback(() => this.bridge.spotify.playContext(contextUri, offset))); }
   pause() { return this.enqueuePlaybackCommand(() => this.bridge.spotify.pause()); }
-  resume() { return this.enqueuePlaybackCommand(() => this.bridge.spotify.resume()); }
+  resume() { return this.enqueuePlaybackCommand(() => this.startPlayback(() => this.bridge.spotify.resume())); }
   next() { return this.enqueuePlaybackCommand(() => this.bridge.spotify.next()); }
   prev() { return this.enqueuePlaybackCommand(() => this.bridge.spotify.previous()); }
   seek(positionMs) { return this.enqueuePlaybackCommand(() => this.bridge.spotify.seek(positionMs)); }

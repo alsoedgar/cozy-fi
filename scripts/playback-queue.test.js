@@ -83,6 +83,21 @@ function fixture() {
   return { queue, calls, events, state: value => { state = { ...state, ...value }; queue.commandAt = 0; }, fail: value => { failure = value; } };
 }
 
+test('restores a managed queue on a replacement local device at its prior position', async () => {
+  const f = fixture();
+  await f.queue.start([song('a'), song('b'), song('c')]);
+  f.calls.length = 0;
+  await f.queue.restoreOnDevice(45210, true);
+  const play = f.calls.find(call => call.endpoint.includes('/play?'));
+  assert.deepEqual(play.body, {
+    uris: ['spotify:track:a', 'spotify:track:b', 'spotify:track:c'],
+    offset: { position: 0 },
+    position_ms: 45210
+  });
+  assert.equal(f.queue.acknowledgedState.progress_ms, 45210);
+  assert.equal(f.queue.acknowledgedState.is_playing, true);
+});
+
 test('playlist starts at selected occurrence and retains the playlist context', async () => {
   const f = fixture();
   const tracks = [song('a', 0), song('duplicate', 2), song('b', 4), song('duplicate', 9), song('c', 10)];
