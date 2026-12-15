@@ -120,9 +120,8 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // 1. Initialize Route Router
-  const navItems = document.querySelectorAll('.nav-item');
+  const navItems = document.querySelectorAll('.nav-item, .quick-link');
   const mainViews = document.querySelectorAll('.main-view');
-  const headerBar = document.getElementById('top-header-bar');
 
   let libraryLoaded = false;
   let searchLoaded = false;
@@ -137,7 +136,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  const router = new RouterClass(navItems, mainViews, headerBar, (viewId) => {
+  const router = new RouterClass(navItems, mainViews, (viewId) => {
     loadView(viewId);
     if (viewId === 'player') {
       updatePlayerView(currentDisplayedTrack || audio.getCurrentTrack());
@@ -145,6 +144,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     // Collapse sidebar automatically on page transition (mobile/desktop responsive feel)
     setSidebarExpanded(false);
+    if (viewId === 'search') searchInput.focus();
   });
 
   // 2. Initialize Sidebar Toggle Drawer
@@ -417,6 +417,8 @@ document.addEventListener('DOMContentLoaded', () => {
     updatePlaybackCapabilityUI(capability);
     updateAudioRoutingStatus(capability);
     ui.setPlaybackCapability(capability);
+    if (spotify.canControlPlayback) ui.updatePlayPauseButtonUI(isSpotifyPlaying);
+    updateHomeAction();
     const external = capability?.mode === 'external';
     const externalControl = external && Boolean(capability?.canControlExternally);
     document.querySelectorAll('[data-play-action]').forEach(button => {
@@ -500,6 +502,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (typeof playingState === 'boolean') {
       isSpotifyPlaying = playingState;
       ui.updatePlayPauseButtonUI(playingState);
+      updateHomeAction();
     }
     syncSidePlayerSnapshot(true);
     schedulePlaybackPoll(typeof playingState === 'boolean' ? 250 : 650);
@@ -579,6 +582,7 @@ document.addEventListener('DOMContentLoaded', () => {
         isSpotifyPlaying = false;
         ui.updatePlayPauseButtonUI(false);
       }
+      updateHomeAction();
       schedulePlaybackPoll(isSpotifyPlaying ? 5000 : 10000);
     } catch (e) {
       if (pollGeneration !== playbackPollGeneration) return;
@@ -672,6 +676,20 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  function updateHomeAction() {
+    const action = document.getElementById('daily-brew-play-btn');
+    const tag = document.getElementById('daily-brew-tag');
+    const linkOnly = spotify.isExternalPlayback && !spotify.canControlPlayback;
+    const hasSong = Boolean(currentDisplayedTrack?.spotifyUri);
+    const playing = isSpotifyPlaying && spotify.canControlPlayback;
+    action.textContent = !spotify.isAuthenticated ? 'CONNECT SPOTIFY'
+      : !hasSong ? 'FIND MUSIC' : linkOnly ? 'OPEN SPOTIFY' : playing ? 'PAUSE' : 'PLAY';
+    tag.textContent = !spotify.isAuthenticated ? 'GET STARTED'
+      : !hasSong ? 'YOUR PLAYER' : playing ? 'NOW PLAYING' : 'SELECTED TRACK';
+    document.getElementById('daily-brew-open-btn').style.display =
+      hasSong && currentDisplayedTrack.spotifyUrl && !linkOnly ? 'inline-flex' : 'none';
+  }
+
   // Daily Brew Now Playing/Suggestion Card updater
   let likeCheckGeneration = 0;
   function updateDailyBrewCard(track) {
@@ -682,11 +700,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const openBtn = document.getElementById('daily-brew-open-btn');
 
     if (track && titleEl && descEl && tagEl && likeBtn && openBtn) {
-      tagEl.textContent = 'NOW PLAYING';
+      updateHomeAction();
       titleEl.textContent = track.title;
       descEl.textContent = `By ${track.artist}. Album: ${track.album || 'Single'}`;
       renderCover('daily-brew-cover-container', track.cover, track.title, 'daily-brew-img');
-      openBtn.style.display = track.spotifyUrl ? 'inline-flex' : 'none';
+      likeBtn.disabled = true;
+      likeBtn.textContent = 'LIKE';
       if (track.spotifyUrl) openBtn.dataset.spotifyUrl = track.spotifyUrl;
       else delete openBtn.dataset.spotifyUrl;
 
@@ -697,6 +716,7 @@ document.addEventListener('DOMContentLoaded', () => {
         likeBtn.setAttribute('data-library-item', libraryItem);
         spotify.checkLiked(libraryItem).then(liked => {
           if (requestGeneration === likeCheckGeneration && likeBtn.getAttribute('data-library-item') === String(libraryItem)) {
+            likeBtn.disabled = false;
             likeBtn.textContent = liked ? 'UNLIKE' : 'LIKE';
           }
         }).catch(error => console.warn('Could not check saved-track state:', error));
@@ -715,21 +735,24 @@ document.addEventListener('DOMContentLoaded', () => {
       alert('Please connect Spotify in Settings first to like tracks!');
       return;
     }
-    if (!libraryItem) return;
+    if (!libraryItem || likeBtn.disabled) return;
+    likeBtn.disabled = true;
 
     try {
       const isLiked = likeBtn.textContent === 'UNLIKE';
       if (isLiked) {
         await spotify.unlikeTrack(libraryItem);
-        likeBtn.textContent = 'LIKE';
+        if (likeBtn.dataset.libraryItem === libraryItem) likeBtn.textContent = 'LIKE';
       } else {
         await spotify.likeTrack(libraryItem);
-        likeBtn.textContent = 'UNLIKE';
+        if (likeBtn.dataset.libraryItem === libraryItem) likeBtn.textContent = 'UNLIKE';
       }
       renderer.invalidateLikedCache();
       if (libraryLoaded && renderer.currentTrackContext?.type === 'liked') await renderer.renderLikedSongs();
     } catch (e) {
       console.error(e);
+    } finally {
+      if (likeBtn.dataset.libraryItem === libraryItem) likeBtn.disabled = false;
     }
   });
   document.getElementById('daily-brew-open-btn').addEventListener('click', () => {
@@ -798,9 +821,10 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('player-bar-artist').textContent = 'Artist';
     document.getElementById('player-view-title').textContent = 'Track Title';
     document.getElementById('player-view-artist').textContent = 'Artist Name • Album';
-    document.getElementById('daily-brew-title').textContent = 'Awaiting Track';
+    document.getElementById('daily-brew-title').textContent = 'Welcome to Cozy-Fi';
     document.getElementById('daily-brew-desc').textContent = 'Connect Spotify in Settings and select a song to begin.';
     const likeButton = document.getElementById('daily-brew-like-btn');
+    likeButton.disabled = true;
     likeButton.textContent = 'LIKE';
     likeButton.removeAttribute('data-library-item');
     const openButton = document.getElementById('daily-brew-open-btn');
@@ -828,6 +852,15 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('daily-brew-play-btn').addEventListener('click', async () => {
     if (!spotify.isAuthenticated) {
       router.navigate('settings');
+      return;
+    }
+    if (!currentDisplayedTrack?.spotifyUri) return router.navigate('search');
+    if (spotify.isExternalPlayback && !spotify.canControlPlayback && currentDisplayedTrack.spotifyUrl) {
+      await spotify.openExternal(currentDisplayedTrack.spotifyUrl).catch(error => showErrorBanner(error.message));
+      return;
+    }
+    if (isSpotifyPlaying && spotify.canControlPlayback) {
+      document.getElementById('player-play-btn').click();
       return;
     }
     try {
@@ -1220,7 +1253,6 @@ document.addEventListener('DOMContentLoaded', () => {
       queueButton.disabled = false;
       queueButton.title = external && !externalControl ? 'Queue is view-only until Spotify playback is available' : 'Queue';
     }
-    document.getElementById('daily-brew-play-btn').textContent = external && !externalControl ? 'SPOTIFY' : 'LISTEN';
     document.getElementById('liked-play-all-btn').textContent = external && !externalControl ? 'SPOTIFY' : 'PLAY';
   }
 
@@ -1294,8 +1326,13 @@ document.addEventListener('DOMContentLoaded', () => {
     searchLoaded = false;
     loadView(router.currentView);
     void searchManager.refreshMix();
+    document.getElementById('home-hint').textContent = authed
+      ? 'Pick up where you left off or explore your mix.'
+      : 'Set up your player to start listening.';
+    updateHomeAction();
     if (authed && !currentDisplayedTrack) {
-      document.getElementById('daily-brew-desc').textContent = 'Pick a song below or search your library.';
+      document.getElementById('daily-brew-title').textContent = 'Choose your first song';
+      document.getElementById('daily-brew-desc').textContent = 'Start with your mix below or search for an artist.';
     }
     if (authed) {
       schedulePlaybackPoll(500);

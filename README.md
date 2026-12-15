@@ -174,6 +174,7 @@ The generated folders are unsigned, unpacked personal builds rather than install
 
 ## Current Spotify constraints
 
+- Version 1.7.0 adds direct navigation on wider windows, personalized Home mixes, compact song rows, local playback startup recovery, and continuous queues from Search.
 - Version 1.6.3 makes queue editing non-interrupting. Add, remove, reorder, and shuffle update the upcoming list without restarting or pausing the current song; the edited order takes effect at the next song boundary.
 - Version 1.6.2 fixes first-song playback on a newly started Cozy-Fi Player: rejected shuffle/repeat settings are retried after Play instead of aborting playback. A track restriction no longer shuts down the standalone player. If you installed 1.6.1, update using the latest release installer.
 - Playback and the Spotify Web API require Premium under Spotify's current platform rules.

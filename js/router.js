@@ -1,9 +1,8 @@
 // Cozy-Fi Router Module
 class Router {
-  constructor(navItems, mainViews, headerBar, onRouteCallback) {
+  constructor(navItems, mainViews, onRouteCallback) {
     this.navItems = navItems;
     this.mainViews = mainViews;
-    this.headerBar = headerBar;
     this.onRouteCallback = onRouteCallback;
     this.currentView = 'home';
 
@@ -43,13 +42,6 @@ class Router {
         view.classList.remove('active');
       }
     });
-
-    // Header bar should only display in Search View
-    if (viewId === 'search') {
-      this.headerBar.style.display = 'flex';
-    } else {
-      this.headerBar.style.display = 'none';
-    }
 
     if (this.onRouteCallback) {
       this.onRouteCallback(viewId);

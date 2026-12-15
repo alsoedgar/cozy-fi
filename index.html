@@ -56,7 +56,13 @@
     <!-- Main Dynamic Section -->
     <div class="app-main-shell">
 
-      <header class="header-bar" id="top-header-bar" style="display: none;"></header>
+      <nav class="header-bar" aria-label="Quick navigation">
+        <button class="quick-link active" data-view="home">Home</button>
+        <button class="quick-link" data-view="search" aria-keyshortcuts="Control+k Meta+k">Search</button>
+        <button class="quick-link" data-view="library">Library</button>
+        <button class="quick-link" data-view="player">Player</button>
+        <button class="quick-link" data-view="settings">Settings</button>
+      </nav>
 
       <!-- VIEWS -->
 
@@ -64,7 +70,7 @@
       <main class="main-view active" id="view-home">
         <div class="welcome-header">
           <h1 id="welcome-greeting">Good Morning.</h1>
-          <p>Ready for your coffee break?</p>
+          <p id="home-hint">Set up your player to start listening.</p>
         </div>
 
         <div class="home-summary-grid" style="display: block;">
@@ -77,8 +83,8 @@
                 <div class="daily-brew-desc" id="daily-brew-desc">Connect Spotify in Settings and select a song to begin.</div>
               </div>
               <div class="daily-brew-controls">
-                <button class="retro-button filled" id="daily-brew-play-btn">LISTEN</button>
-                <button class="retro-button" id="daily-brew-like-btn">LIKE</button>
+                <button class="retro-button filled" id="daily-brew-play-btn">CONNECT SPOTIFY</button>
+                <button class="retro-button" id="daily-brew-like-btn" disabled>LIKE</button>
                 <button class="retro-button" id="daily-brew-open-btn" style="display:none;">SPOTIFY</button>
               </div>
             </div>
@@ -149,9 +155,10 @@
 
           <div class="search-bar-large">
             <label for="main-search-input" class="visually-hidden">Search Spotify tracks</label>
-            <input type="text" placeholder="Search songs and artists (Ctrl / ⌘ + K)" id="main-search-input" autocomplete="off">
+            <input type="search" placeholder="Search songs and artists" id="main-search-input" autocomplete="off">
           </div>
 
+          <div id="search-feedback" role="status" class="visually-hidden"></div>
           <div class="search-sub-title" id="search-sub-title">Recommended</div>
 
           <div class="mood-grid" id="search-recommendations-grid">

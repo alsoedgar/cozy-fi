@@ -2645,6 +2645,12 @@ async function runSmokeTest() {
         });
         document.querySelector('[data-theme="morning-lo-fi"]').click();
         activate('home');
+        const startButton = document.getElementById('daily-brew-play-btn');
+        startButton.click();
+        const setupAction = startButton.textContent === 'CONNECT SPOTIFY' &&
+          document.getElementById('view-settings').classList.contains('active') &&
+          document.getElementById('daily-brew-like-btn').disabled &&
+          !document.querySelector('.quick-link').getClientRects().length;
         const density = document.getElementById('compact-track-toggle');
         if (density.checked) density.click();
         density.click();
@@ -2677,7 +2683,7 @@ async function runSmokeTest() {
         await demo.refreshMix();
         document.querySelectorAll('#mix-tracks .play-row-btn')[1]?.click();
         const checks = {
-          compactRows, searchShortcut, playlistValidation: playlistValidation && !playlistDialog.open,
+          setupAction, compactRows, searchShortcut, playlistValidation: playlistValidation && !playlistDialog.open,
           mix: queued.map(track => track.id).join('') === 'bc' && viewFits('home'),
           title: document.title === 'Cozy-Fi',
           api: Boolean(window.cozyApi),
@@ -2755,9 +2761,11 @@ async function runSmokeTest() {
         const playerTop = document.querySelector('.player-bar').getBoundingClientRect().top;
         const shellBottom = document.querySelector('.app-container').getBoundingClientRect().bottom;
         const pagesFit = ['home', 'search', 'library', 'settings', 'player'].every(view => {
-          const nav = document.querySelector('[data-view="' + view + '"]');
-          if (nav) nav.click();
-          else document.getElementById('player-track-info-trigger').click();
+          const nav = document.querySelector('.quick-link[data-view="' + view + '"]');
+          if (!nav?.getClientRects().length) return false;
+          nav.click();
+          if (nav.getAttribute('aria-current') !== 'page' ||
+              !document.getElementById('view-' + view).classList.contains('active')) return false;
           const element = document.getElementById('view-' + view);
           const visibleChildren = Array.from(element.children).filter(child => child.getClientRects().length > 0);
           element.scrollTop = element.scrollHeight;

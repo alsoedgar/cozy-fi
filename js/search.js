@@ -57,11 +57,16 @@ class SearchManager {
     const button = document.getElementById('mix-refresh');
     const mode = document.getElementById('mix-mode').value;
     section.hidden = !this.spotify.isAuthenticated;
-    this.mixTracks = [];
-    list.replaceChildren();
+    // Keep the current list usable during refresh, including transient failures.
+    if (!refresh || section.hidden) {
+      this.mixTracks = [];
+      list.replaceChildren();
+    }
+    list.removeAttribute('aria-busy');
     button.disabled = false;
     if (section.hidden) return;
     button.disabled = true;
+    list.setAttribute('aria-busy', 'true');
     note.textContent = 'Finding songs…';
     try {
       const songs = await this.discovery.load(mode, refresh);
@@ -78,7 +83,10 @@ class SearchManager {
     } catch {
       if (generation === this.mixGeneration) note.textContent = 'Couldn’t load this mix. Check your connection and refresh.';
     } finally {
-      if (generation === this.mixGeneration) button.disabled = false;
+      if (generation === this.mixGeneration) {
+        button.disabled = false;
+        list.removeAttribute('aria-busy');
+      }
     }
   }
 
@@ -138,6 +146,8 @@ class SearchManager {
 
   async triggerSearch(query, requestedPage = 1) {
     clearTimeout(this.debounceTimeout);
+    const feedback = document.getElementById('search-feedback');
+    feedback.textContent = query ? 'Searching…' : '';
     document.getElementById('search-sub-title').hidden = Boolean(query);
     const searchGeneration = ++this.searchGeneration;
     if (!query) {
@@ -202,6 +212,7 @@ class SearchManager {
     if (searchGeneration !== this.searchGeneration) return;
 
     if (searchError) {
+      feedback.textContent = 'Search unavailable.';
       this.resultsContainer.textContent = 'Spotify search could not load. Check your connection and try again.';
       this.resultsContainer.removeAttribute('aria-busy');
       return;
@@ -209,11 +220,13 @@ class SearchManager {
 
     if (searchResults.length === 0) {
       const msg = this.spotify.isAuthenticated ? 'No matching tracks found.' : 'No tracks found. Please connect Spotify in Settings to search tracks.';
+      feedback.textContent = msg;
       this.resultsContainer.innerHTML = `<div style="text-align:center; padding: 20px; font-family: monospace; width:100%;">${msg}</div>`;
       this.resultsContainer.removeAttribute('aria-busy');
       return;
     }
 
+    feedback.textContent = searchResults.length + ' results on page ' + this.searchPage;
     this.renderTracksList(searchResults, `SEARCH RESULTS FOR "${query.toUpperCase()}"`);
     this.renderSearchPagination(searchTotal, this.searchPage, query);
   }
